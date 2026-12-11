@@ -1,0 +1,38 @@
+* { box-sizing: border-box; }
+body { margin: 0; color: #142823; background: #eaf0ec; font: 10pt/1.4 "DejaVu Sans", sans-serif; }
+.toolbar, .paper { max-width: 210mm; margin: auto; }
+.toolbar { padding: 14px; overflow: hidden; }
+.toolbar a { color: #145449; font-weight: bold; line-height: 36px; }
+.toolbar button { float: right; color: white; background: #145449; border: 0; padding: 9px 12px; border-radius: 6px; font: inherit; cursor: pointer; }
+.paper { background: white; padding: 12mm 14mm 17mm; margin-bottom: 20px; }
+.letterhead { border-top: 4pt solid #145449; border-bottom: 1px solid #cdd9d2; padding: 8pt 0 9pt; page-break-inside: avoid; }
+.letterhead p { margin: 0; }
+.brand { font-size: 17pt; font-weight: bold; letter-spacing: -.25pt; }
+.brand span { font-size: 10pt; color: #145449; }
+.address { color: #495b55; font-size: 8pt; }
+h1 { font-size: 22pt; margin: 11pt 0 3pt; letter-spacing: -.6pt; page-break-after: avoid; }
+.report-meta p { margin: 2pt 0 8pt; color: #495b55; }
+h2 { margin: 13pt 0 4pt; color: #145449; font-size: 11pt; page-break-after: avoid; }
+table { width: 100%; border-collapse: collapse; font-size: 9pt; }
+thead { display: table-header-group; }
+tr, .summary { page-break-inside: avoid; break-inside: avoid; }
+th, td { padding: 4pt 5pt; border-bottom: 1px solid #cdd9d2; text-align: right; vertical-align: top; }
+th { color: #495b55; font-size: 8pt; }
+th:first-child, td:first-child { text-align: left; width: 45%; word-wrap: break-word; overflow-wrap: anywhere; }
+td:not(:first-child) { white-space: nowrap; }
+td small { display: block; margin-top: 1pt; color: #495b55; }
+td strong { font-weight: normal; }
+.voided td { color: #495b55; }
+.summary td, .summary td:first-child { width: 20%; text-align: left; padding: 7pt 6pt; white-space: normal; }
+.summary span, .summary strong { display: block; }
+.summary span { color: #495b55; font-size: 8pt; }
+.summary strong { color: #145449; font-size: 11pt; font-weight: bold; }
+@page { size: A4; margin: 12mm 14mm 14mm; }
+.pdf { background: white; }
+.pdf .toolbar { display: none; }
+.pdf .paper { padding: 0; margin: 0; max-width: none; }
+@media print {
+  body { background: white; }
+  .toolbar { display: none; }
+  .paper { padding: 0; margin: 0; max-width: none; }
+}

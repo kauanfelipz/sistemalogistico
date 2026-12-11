@@ -1,0 +1,413 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Over System | Atendimento da loja</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <a class="brand" href="#recepcao">
+      <span class="brand-mark" aria-hidden="true">OS</span>
+      <span>Over System<small>Electronics</small></span>
+    </a>
+    <nav aria-label="Menu">
+      <a href="#recepcao"><span aria-hidden="true">↳</span>Recepção</a>
+      <a href="#ordens"><span aria-hidden="true">▤</span>Ordens de serviço</a>
+      <a href="#produtos"><span aria-hidden="true">▦</span>Produtos e estoque</a>
+      <a href="#vendas"><span aria-hidden="true">◇</span>Vendas</a>
+      <a href="#comissoes"><span aria-hidden="true">↗</span>Comissões</a>
+    </nav>
+    <div class="network-actions">
+      <button class="secondary" id="show-network" type="button" hidden>Acesso na rede</button>
+      <button class="secondary" id="leave-network" type="button" hidden>Sair do sistema</button>
+    </div>
+  </aside>
+
+  <main>
+    <p id="boot-error" class="notice error" role="alert" hidden></p>
+
+    <section id="recepcao" class="screen">
+      <header class="page-heading page-heading-actions">
+        <div>
+          <h1>Recepção</h1>
+          <p>Registre o equipamento para abrir a ordem de serviço e emitir a etiqueta.</p>
+        </div>
+        <a class="button secondary" href="#ordens">Ver fila de OS</a>
+      </header>
+      <form id="reception-form" class="card">
+        <h2>Nova entrada</h2>
+        <div class="fields">
+          <label>Nome do cliente<input name="customer" maxlength="100" required></label>
+          <label>Telefone <small>(opcional)</small><input name="phone" type="tel" maxlength="35"></label>
+          <label>Equipamento<input name="equipment" placeholder="Ex.: inversor de tensão" maxlength="150" required></label>
+          <label>Data de entrada<input name="received_on" type="date" required></label>
+          <label>Marca <small>(opcional)</small><input name="brand" maxlength="100" placeholder="Ex.: Usina"></label>
+          <label>Modelo <small>(opcional)</small><input name="model" maxlength="100" placeholder="Ex.: 2500W"></label>
+          <label class="wide">Observações de entrada <small>(opcional)</small>
+            <textarea name="condition_notes" rows="4" maxlength="2000" placeholder="Ex.: sem carregador, carcaça trincada"></textarea>
+          </label>
+        </div>
+        <div class="actions"><button type="submit">Salvar entrada e gerar OS</button></div>
+        <p class="notice error" role="alert" hidden></p>
+      </form>
+      <div id="reception-result" class="card result" hidden>
+        <h2 id="reception-result-title" role="status"></h2>
+        <div class="actions">
+          <button id="new-label" type="button">Etiqueta</button>
+          <a id="new-order" class="button secondary" href="#ordens">Abrir OS</a>
+        </div>
+      </div>
+    </section>
+
+    <section id="ordens" class="screen" hidden>
+      <header class="page-heading page-heading-actions">
+        <div>
+          <h1>Ordens de serviço</h1>
+          <p>Acompanhe os equipamentos da entrada até a retirada.</p>
+        </div>
+        <a class="button" href="#recepcao">+ Nova entrada</a>
+      </header>
+      <div id="order-stage-overview" class="stage-overview" aria-label="Ordens por situação"></div>
+      <div id="orders-list" class="card">
+        <header class="card-heading queue-heading">
+          <h2>Fila de atendimento</h2>
+          <p id="order-result-count" class="result-count" aria-live="polite"></p>
+        </header>
+        <form id="order-search" class="filters">
+          <label>Buscar OS<input name="q" type="search" placeholder="Número, cliente, telefone ou equipamento"></label>
+          <label>Situação<select name="stage"><option value="">Todas</option></select></label>
+          <button type="submit">Buscar</button>
+          <button type="button" id="clear-order-search" class="secondary" hidden>Limpar filtros</button>
+        </form>
+        <p class="notice error" role="alert" hidden></p>
+        <div id="orders-table" class="table-wrap"></div>
+      </div>
+      <div id="order-detail" class="card" hidden>
+        <header class="order-header">
+          <a href="#ordens" class="back-link">Voltar às ordens</a>
+          <div class="card-heading">
+            <div><h2 id="order-title"></h2><p id="order-detail-subtitle"></p></div>
+            <div class="actions order-actions">
+              <button id="order-label" type="button" class="secondary">Etiqueta</button>
+              <a id="order-document" class="button secondary" target="_blank" rel="noopener">Ver OS para imprimir</a>
+              <a id="order-whatsapp" class="button" target="_blank" rel="noopener noreferrer" hidden>Enviar orçamento pelo WhatsApp</a>
+            </div>
+          </div>
+          <p id="order-whatsapp-hint" class="order-whatsapp-hint" hidden>Para enviar o orçamento, informe um telefone com DDD em Dados complementares.</p>
+        </header>
+        <section class="order-status-panel" aria-labelledby="order-status-title">
+          <div class="order-status-change">
+            <h3 id="order-status-title">Situação atual</h3>
+            <div id="order-stage" aria-live="polite"></div>
+            <form id="order-stage-form">
+              <div class="status-form-fields">
+                <label>Nova situação<select name="stage" required></select></label>
+                <button type="submit">Atualizar situação</button>
+              </div>
+              <p class="notice" role="status" hidden></p>
+            </form>
+          </div>
+          <div class="order-status-history">
+            <h3>Histórico de situação</h3>
+            <ol id="order-stage-history"></ol>
+          </div>
+        </section>
+        <dl id="order-facts" class="facts"></dl>
+        <form id="work-form">
+          <section class="order-section order-quote" aria-labelledby="order-quote-heading">
+            <h3 id="order-quote-heading">Serviço e orçamento</h3>
+            <div class="fields quote-service-fields">
+              <label>Serviço a realizar
+                <textarea name="work_needed" rows="5" maxlength="5000" placeholder="Escreva o reparo que será feito. Ex.: trocar o bloco de saída de áudio e testar o amplificador em bancada."></textarea>
+              </label>
+              <label>Valor do serviço (R$)
+                <input name="service_price" inputmode="decimal" maxlength="11" placeholder="0,00">
+              </label>
+              <div class="wide draft-actions">
+                <button id="generate-order-draft" class="secondary" type="button">Gerar rascunho com IA</button>
+                <p id="order-draft-feedback" role="status" hidden></p>
+              </div>
+            </div>
+            <div class="order-quote-items">
+              <div class="card-heading">
+                <h4>Peças e outros serviços</h4>
+                <button id="add-order-item" type="button" class="secondary">Adicionar item</button>
+              </div>
+              <p id="order-items-empty" class="empty">Adicione apenas o que será cobrado à parte.</p>
+              <div id="order-items"></div>
+            </div>
+            <div class="quote-bottom">
+              <div class="quote-payment">
+                <h4>Condições de pagamento</h4>
+                <div class="fields">
+                  <label>Cartão sem juros<select name="card_installments"><option value="">Selecione</option></select>
+                    <small id="order-card-preview" class="quote-payment-preview"></small>
+                  </label>
+                  <label>Valor com desconto no Pix (R$)
+                    <input name="pix_price" inputmode="decimal" maxlength="11" placeholder="0,00">
+                    <small id="order-pix-preview" class="quote-payment-preview"></small>
+                  </label>
+                  <label class="wide">Outras condições <small>(opcional)</small>
+                    <textarea name="payment_terms" rows="2" maxlength="2500" placeholder="Ex.: entrada para encomendar a peça ou pagamento na retirada"></textarea>
+                  </label>
+                  <label>Validade do orçamento (dias úteis) <small>(opcional)</small>
+                    <input name="quote_days" type="number" min="1" max="365">
+                  </label>
+                </div>
+              </div>
+              <div class="order-totals">
+                <h4>Resumo do orçamento</h4>
+                <label id="order-general-discount" hidden>Desconto geral registrado (R$)<input name="discount" inputmode="decimal" maxlength="11" placeholder="0,00"></label>
+                <dl>
+                  <div id="order-subtotal-row" hidden><dt>Subtotal</dt><dd id="order-subtotal"></dd></div>
+                  <div class="quote-total"><dt>Valor cheio</dt><dd id="order-total" aria-live="polite"></dd></div>
+                </dl>
+              </div>
+            </div>
+          </section>
+          <section class="order-section">
+            <h3>Laudo técnico</h3>
+            <div class="fields">
+              <label>Tipo de manutenção<select name="kind">
+                <option value="equipment">Equipamento</option>
+                <option value="vehicle">Veículo</option>
+              </select></label>
+              <label id="order-brand">Marca <small>(opcional)</small><input name="brand" maxlength="100"></label>
+              <label>Modelo <small>(opcional)</small><input name="model" maxlength="100"></label>
+              <label id="order-plate" hidden>Placa <small>(opcional)</small><input name="plate" maxlength="20"></label>
+              <label class="wide">Diagnóstico <small>(opcional)</small><textarea name="diagnosis" rows="3" maxlength="5000" placeholder="Sintomas relatados ou constatações confirmadas em bancada"></textarea></label>
+            </div>
+          </section>
+          <section class="order-section">
+            <h3>Dados complementares</h3>
+            <div class="fields">
+              <label>CPF/CNPJ <small>(opcional)</small><input name="customer_doc" maxlength="30"></label>
+              <label>Telefone / WhatsApp <small>(opcional)</small><input name="phone" type="tel" maxlength="35" placeholder="(DDD) número"></label>
+              <label>Endereço do cliente <small>(opcional)</small><input name="address" maxlength="250"></label>
+              <label>Garantia <small>(opcional)</small><input name="warranty" maxlength="1000"></label>
+              <label class="wide">Observações finais <small>(opcional)</small><textarea name="notes" rows="3" maxlength="2500"></textarea></label>
+            </div>
+          </section>
+          <div class="actions"><button type="submit">Salvar OS</button></div>
+          <p class="notice" role="status" hidden></p>
+        </form>
+      </div>
+    </section>
+
+    <section id="produtos" class="screen" hidden>
+      <header class="page-heading">
+        <h1>Produtos e estoque</h1>
+        <p>Catálogo e estoque compartilhados com o Messenger Bot.</p>
+      </header>
+      <div class="split">
+        <form id="product-form" class="card">
+          <h2 id="product-title">Novo produto</h2>
+          <div class="fields">
+            <label class="wide">Nome<input name="name" maxlength="100" required></label>
+            <label>Código interno <small>(opcional)</small><input name="sku" maxlength="40"></label>
+            <label>Condição
+              <select name="condition"><option value="novo">Novo</option><option value="usado">Usado</option></select>
+            </label>
+            <label>Preço (R$)<input name="price" inputmode="decimal" placeholder="0,00" required></label>
+            <label>Estoque atual<input name="stock" type="number" min="0" max="999999999" value="0" required></label>
+            <label class="wide">Descrição<textarea name="description" rows="3" maxlength="5000" required></textarea></label>
+          </div>
+          <div class="actions">
+            <button type="submit">Salvar produto</button>
+            <button id="cancel-product" class="secondary" type="button" hidden>Cancelar edição</button>
+          </div>
+          <p class="notice" role="status" hidden></p>
+        </form>
+        <div class="card">
+          <h2>Catálogo</h2>
+          <div id="products-table" class="table-wrap"></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="vendas" class="screen" hidden>
+      <header class="page-heading">
+        <h1>Vendas</h1>
+        <p>Registre a venda de balcão e dê baixa nos produtos do estoque.</p>
+      </header>
+      <div class="split sale-layout">
+        <div class="card">
+          <h2>Nova venda</h2>
+          <form id="sale-item-form" class="filters">
+            <label>Produto<select name="product_id" required></select></label>
+            <label>Quantidade<input name="quantity" type="number" min="1" max="9999" value="1" required></label>
+            <button type="submit" class="secondary">Adicionar</button>
+            <p class="notice error wide" role="alert" hidden></p>
+          </form>
+          <div id="cart-table" class="table-wrap"></div>
+          <form id="sale-form">
+            <div class="fields sale-seller">
+              <label>Vendedor<select name="seller_id"><option value="">Sem vendedor</option></select></label>
+              <div id="sale-commission" class="sale-commission" hidden>
+                <span>Comissão da venda</span><strong id="sale-commission-total"></strong>
+              </div>
+            </div>
+            <div class="checkout">
+              <label>Pagamento<select name="payment" required><option value="">Selecione</option></select></label>
+              <label>Desconto na venda (R$)
+                <input name="discount" inputmode="decimal" maxlength="16" placeholder="0,00" aria-describedby="sale-discount-error">
+                <small id="sale-discount-error" class="field-error" hidden>Informe um desconto de até o subtotal.</small>
+              </label>
+              <div class="total"><span>Total</span><strong id="sale-total"></strong></div>
+            </div>
+            <div class="actions"><button type="submit" disabled>Registrar venda</button></div>
+            <p class="notice" role="status" hidden></p>
+          </form>
+        </div>
+        <div class="card">
+          <h2>Histórico de vendas</h2>
+          <div id="sales-table" class="table-wrap"></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="comissoes" class="screen" hidden>
+      <header class="page-heading">
+        <h1>Comissões</h1>
+        <p>Vendas, recebimentos e pagamentos dos períodos em aberto.</p>
+      </header>
+      <div class="commission-summary" aria-label="Resumo de comissões">
+        <div><span>Vendas comissionadas</span><strong id="commission-sold"></strong></div>
+        <div><span>Comissões geradas</span><strong id="commission-earned"></strong></div>
+        <div><span>Recebimentos avulsos</span><strong id="commission-reimbursable"></strong></div>
+        <div><span>Pagamentos registrados</span><strong id="commission-paid"></strong></div>
+        <div><span>Saldo líquido</span><strong id="commission-balance"></strong></div>
+      </div>
+      <div class="card">
+        <h2>Saldos por vendedor</h2>
+        <div id="sellers-table" class="table-wrap"></div>
+      </div>
+      <div class="card" id="commission-detail" hidden>
+        <header class="card-heading">
+          <div><h2 id="commission-title"></h2><p id="seller-balance"></p></div>
+          <div class="actions commission-actions">
+            <button id="settle-commission" type="button" class="secondary" hidden>Quitar e fechar</button>
+            <a id="commission-pdf" class="button secondary" target="_blank" rel="noopener">Exportar PDF</a>
+            <a class="button secondary" href="#comissoes">Fechar extrato</a>
+          </div>
+        </header>
+        <form id="commission-receivable" class="commission-receivable" aria-labelledby="commission-receivable-title">
+          <h3 id="commission-receivable-title">Recebimentos</h3>
+          <div class="filters receivable-fields">
+            <label>Descrição<input name="description" maxlength="200" placeholder="Ex.: compra de material ou participação em projeto" required></label>
+            <label>Valor a receber (R$)<input name="amount" inputmode="decimal" maxlength="11" placeholder="0,00" required></label>
+            <button type="submit">Adicionar recebimento</button>
+          </div>
+          <p class="notice" role="status" hidden></p>
+        </form>
+        <form id="commission-payment" class="filters commission-payment">
+          <label>Valor pago (R$)<input name="amount" inputmode="decimal" maxlength="11" placeholder="0,00" required></label>
+          <button type="submit">Registrar pagamento</button>
+          <p class="notice wide" role="status" hidden></p>
+        </form>
+        <div id="commission-table" class="table-wrap"></div>
+        <details id="commission-history" hidden>
+          <summary>Períodos quitados</summary>
+          <ul id="commission-periods"></ul>
+        </details>
+      </div>
+      <div class="split commission-tools">
+        <form id="seller-form" class="card">
+          <h2>Novo vendedor</h2>
+          <label>Nome<input name="name" maxlength="100" required></label>
+          <div class="actions"><button type="submit">Cadastrar vendedor</button></div>
+          <p class="notice" role="status" hidden></p>
+        </form>
+        <form id="commission-import" class="card">
+          <h2>Importar histórico</h2>
+          <div class="fields">
+            <label class="wide">CSV do sistema antigo<input type="file" name="file" accept=".csv,text/csv" required></label>
+            <label class="wide">Nome do vendedor<input name="name" maxlength="100" required></label>
+          </div>
+          <div class="actions"><button type="submit">Importar CSV</button></div>
+          <p class="notice" role="status" hidden></p>
+        </form>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="network-dialog" aria-labelledby="network-title">
+    <header class="card-heading">
+      <h2 id="network-title">Acesso na rede</h2>
+      <form method="dialog"><button class="secondary">Fechar</button></form>
+    </header>
+    <p>No outro computador, conectado à rede da loja, abra o endereço e informe o código.</p>
+    <dl class="facts network-facts">
+      <div><dt>Endereço</dt><dd><a id="network-url"></a></dd></div>
+      <div><dt>Código de acesso</dt><dd><code id="network-code"></code></dd></div>
+    </dl>
+  </dialog>
+
+  <dialog id="order-draft-dialog" aria-labelledby="order-draft-title">
+    <header class="card-heading">
+      <h2 id="order-draft-title">Rascunho do laudo técnico</h2>
+      <form method="dialog"><button class="secondary">Fechar</button></form>
+    </header>
+    <p>Revise as constatações e as etapas previstas antes de usar o texto na OS.</p>
+    <div class="draft-output">
+      <h3>Diagnóstico</h3><p id="draft-diagnosis"></p>
+      <h3>Serviço a realizar</h3><p id="draft-service"></p>
+    </div>
+    <div class="actions"><button id="apply-order-draft" type="button">Usar na OS</button></div>
+  </dialog>
+
+  <dialog id="sale-dialog" aria-labelledby="sale-title">
+    <div class="card-heading"><h2 id="sale-title">Detalhes da venda</h2><form method="dialog"><button class="secondary">Fechar</button></form></div>
+    <p id="sale-info"></p>
+    <div id="sale-lines" class="table-wrap"></div>
+  </dialog>
+
+  <dialog id="commission-settle-dialog" aria-labelledby="commission-settle-title">
+    <div class="card-heading">
+      <h2 id="commission-settle-title">Fechar período de comissões</h2>
+      <form method="dialog"><button class="secondary">Cancelar</button></form>
+    </div>
+    <form id="commission-settle-form">
+      <p id="commission-settle-message"></p>
+      <div class="actions"><button type="submit">Confirmar fechamento</button></div>
+      <p class="notice" role="status" hidden></p>
+    </form>
+  </dialog>
+
+  <dialog id="commission-void" aria-labelledby="commission-void-title">
+    <div class="card-heading">
+      <h2 id="commission-void-title">Estornar lançamento</h2>
+      <form method="dialog"><button class="secondary">Fechar</button></form>
+    </div>
+    <form id="commission-void-form">
+      <p id="commission-void-summary"></p>
+      <label>Motivo do estorno<input name="reason" maxlength="200" required></label>
+      <div class="actions"><button type="submit">Confirmar estorno</button></div>
+      <p class="notice" role="status" hidden></p>
+    </form>
+  </dialog>
+
+  <dialog id="label-dialog" aria-labelledby="label-title">
+    <div class="card-heading"><h2 id="label-title">Etiqueta</h2><form method="dialog"><button class="secondary">Fechar</button></form></div>
+    <form id="label-form">
+      <div class="fields">
+        <label>Largura (mm)<input name="width" type="number" min="25" max="150" value="58" required></label>
+        <label>Altura (mm)<input name="height" type="number" min="20" max="250" value="40" required></label>
+        <label class="wide">Número na etiqueta
+          <select name="number"><option value="os">Número da OS</option><option value="phone">Telefone do cliente</option></select>
+        </label>
+      </div>
+      <div id="label-preview" class="label-preview"></div>
+      <p class="notice" role="status" hidden></p>
+      <div class="actions">
+        <button type="submit">Imprimir no USB</button>
+        <button id="print-browser" type="button" class="secondary">Imprimir pelo navegador</button>
+      </div>
+    </form>
+  </dialog>
+  <div id="print-area" aria-hidden="true"></div>
+</body>
+</html>

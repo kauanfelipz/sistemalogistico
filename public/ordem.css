@@ -1,0 +1,62 @@
+:root {
+  color-scheme: light;
+  font-family: system-ui, sans-serif;
+  color: #142823;
+  background: #eaf0ec;
+  --accent: #145449;
+  --muted: #465b54;
+  --line: #cdd9d2;
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+.toolbar { max-width: 210mm; margin: 0 auto; padding: 16px; display: flex; gap: 16px; justify-content: space-between; align-items: center; }
+.toolbar a { color: var(--accent); font-weight: 650; }
+.toolbar-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px 16px; }
+.toolbar button { cursor: pointer; background: var(--accent); color: white; font: inherit; font-weight: 650; border: 0; border-radius: 7px; padding: 10px 14px; }
+.paper { max-width: 210mm; min-height: 270mm; background: white; margin: 0 auto 30px; padding: 13mm 14mm 15mm; box-shadow: 0 2px 14px #1037291a; font-size: 10pt; line-height: 1.42; }
+.letterhead { display: flex; justify-content: space-between; align-items: flex-start; gap: 14pt; padding-top: 11pt; border-top: 4pt solid var(--accent); border-bottom: 1px solid var(--line); padding-bottom: 12pt; break-inside: avoid; }
+.brand { margin: 0; font-weight: 750; font-size: 17pt; letter-spacing: -.035em; }
+.brand span { font-size: 10pt; font-weight: 700; color: var(--accent); letter-spacing: .01em; }
+.address { margin: 3pt 0 0; color: var(--muted); font-size: 8pt; }
+.metadata { margin: 2pt 0 0; min-width: 102pt; white-space: nowrap; }
+.metadata div, .totals div { display: flex; align-items: baseline; justify-content: space-between; gap: 12pt; }
+.metadata div + div { margin-top: 3pt; }
+.metadata dd { font-weight: 680; }
+.document-title { display: flex; gap: 12pt; align-items: baseline; justify-content: space-between; padding: 13pt 0 10pt; break-inside: avoid; }
+h1 { font-size: 24pt; letter-spacing: -.045em; line-height: 1.08; margin: 0; }
+.document-title p { margin: 0; color: var(--accent); text-align: right; font-weight: 680; }
+section { margin: 0 0 11pt; }
+h2 { display: block; color: var(--accent); border-bottom: 1px solid var(--line); padding: 0 0 3pt; margin: 0 0 5pt; font-size: 11pt; break-after: avoid; }
+h3, dt { color: var(--muted); font-size: 8.5pt; font-weight: 680; }
+h3 { margin: 0 0 1pt; break-after: avoid; }
+.facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4pt 14pt; margin: 0; break-inside: avoid; }
+.facts .wide { grid-column: 1 / -1; }
+dd { margin: 0; overflow-wrap: anywhere; }
+.text-block { margin: 5pt 0 0; }
+.text-block p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; orphans: 2; widows: 2; }
+table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+th, td { text-align: right; padding: 4pt 4pt; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-weight: 700; color: var(--muted); font-size: 8.5pt; }
+tr { break-inside: avoid; }
+td:first-child, th:first-child { text-align: left; width: 58%; white-space: pre-wrap; overflow-wrap: anywhere; }
+td:not(:first-child) { white-space: nowrap; }
+.totals { width: max-content; min-width: min(100%, 176pt); margin: 6pt 0 0 auto; break-inside: avoid; font-variant-numeric: tabular-nums; }
+.totals dd { font-weight: 650; white-space: nowrap; }
+.grand-total { border-top: 1.5pt solid var(--accent); margin-top: 3pt; padding-top: 3pt; }
+.grand-total dt, .grand-total dd { color: var(--accent); font-size: 11pt; font-weight: 750; }
+.signature { max-width: 203pt; margin-top: 28pt; padding-top: 4pt; text-align: center; color: var(--muted); font-size: 8pt; border-top: 1px solid var(--line); break-inside: avoid; }
+@media screen and (max-width: 550px) {
+  .paper { padding: 18px 14px 30px; min-height: 0; }
+  h1 { font-size: 20pt; }
+  .brand span { display: block; }
+}
+@page { size: A4; margin: 12mm 14mm 14mm; }
+@media print {
+  html, body { background: white; }
+  .toolbar { display: none; }
+  .paper { max-width: none; min-height: 0; padding: 0; margin: 0; box-shadow: none; }
+  .letterhead { padding-block: 9pt; }
+  .document-title { padding-block: 10pt 8pt; }
+  section { margin-bottom: 8pt; }
+  .signature { margin-top: 22pt; }
+}

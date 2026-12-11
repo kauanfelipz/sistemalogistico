@@ -1,0 +1,4 @@
+/dados/
+*.acesso-rede
+__pycache__/
+*.pyc

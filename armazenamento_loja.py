@@ -1,0 +1,109 @@
+from pathlib import Path
+
+
+CATALOG_PRODUCTS = """
+    SELECT id, COALESCE(loja_sku, '') AS sku, nome AS name, descricao AS description,
+           condicao AS condition, CAST(ROUND(preco * 100) AS INTEGER) AS price_cents,
+           estoque AS stock, loja_revision AS revision
+    FROM catalog.produtos WHERE ativo = 1
+"""
+
+
+class CatalogStorageError(ValueError):
+    pass
+
+
+def attach_catalog(db, path):
+    db.execute("ATTACH DATABASE ? AS catalog", (Path(path).resolve().as_uri() + "?mode=rw",))
+
+
+def require_atomic_journals(db):
+    for schema in ("main", "catalog"):
+        if db.execute(f"PRAGMA {schema}.journal_mode").fetchone()[0] != "delete":
+            raise CatalogStorageError("Reinicie o sistema da loja para restabelecer o acesso seguro ao estoque.")
+        db.execute(f"PRAGMA {schema}.synchronous = FULL")
+
+
+def initialize_catalog(db):
+    fields = {row["name"] for row in db.execute("PRAGMA catalog.table_info(produtos)")}
+    required = {"id", "nome", "descricao", "condicao", "preco", "preco_minimo", "estoque", "ativo"}
+    if not required <= fields:
+        raise ValueError("O arquivo selecionado não tem o catálogo do Messenger Bot inicializado.")
+    catalog_file = next(row["file"] for row in db.execute("PRAGMA database_list") if row["name"] == "catalog")
+    if db.execute("SELECT 1 FROM main.sqlite_master WHERE name = 'loja_catalogo'").fetchone():
+        verify_catalog_path(db, catalog_file)
+
+    # SQLite só faz um commit atômico entre arquivos com rollback journals, sem WAL.
+    for schema in ("main", "catalog"):
+        db.execute(f"PRAGMA {schema}.journal_mode = DELETE")
+    require_atomic_journals(db)
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        fields = {row["name"] for row in db.execute("PRAGMA catalog.table_info(produtos)")}
+        if "loja_sku" not in fields:
+            db.execute("ALTER TABLE catalog.produtos ADD COLUMN loja_sku TEXT COLLATE NOCASE")
+        if "loja_revision" not in fields:
+            db.execute("ALTER TABLE catalog.produtos ADD COLUMN loja_revision INTEGER NOT NULL DEFAULT 1")
+        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS catalog.loja_produto_sku ON produtos(loja_sku)")
+        db.execute("""
+            CREATE TRIGGER IF NOT EXISTS catalog.loja_produto_revisao
+            AFTER UPDATE OF nome, descricao, condicao, preco, preco_minimo, estoque, ativo, loja_sku ON produtos
+            FOR EACH ROW BEGIN
+                UPDATE produtos SET loja_revision = OLD.loja_revision + 1 WHERE id = OLD.id;
+            END
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS loja_catalogo (
+                id INTEGER PRIMARY KEY CHECK (id = 1), catalog_path TEXT NOT NULL
+            )
+        """)
+        verify_catalog_path(db, catalog_file)
+        fields = {row["name"] for row in db.execute("PRAGMA main.table_info(products)")}
+        if "bot_product_id" not in fields:
+            db.execute("ALTER TABLE products ADD COLUMN bot_product_id INTEGER")
+        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS shop_bot_product ON products(bot_product_id)")
+        import_products(db)
+        db.execute("INSERT OR IGNORE INTO loja_catalogo VALUES (1, ?)", (catalog_file,))
+
+
+def verify_catalog_path(db, catalog_file):
+    linked = db.execute("SELECT catalog_path FROM loja_catalogo WHERE id = 1").fetchone()
+    if linked and linked["catalog_path"] != catalog_file:
+        raise ValueError("A loja já está vinculada a outro catálogo. Confira o caminho informado.")
+
+
+def normalized_name(name):
+    return " ".join(name.casefold().split())
+
+
+def import_products(db):
+    catalog_by_name = {}
+    for row in db.execute("SELECT id, nome, loja_sku FROM catalog.produtos WHERE ativo = 1"):
+        catalog_by_name.setdefault(normalized_name(row["nome"]), []).append(row)
+    unlinked = db.execute(
+        "SELECT id, sku, name, price_cents, stock FROM products WHERE bot_product_id IS NULL ORDER BY id"
+    ).fetchall()
+    for row in unlinked:
+        matches = catalog_by_name.get(normalized_name(row["name"]), [])
+        if len(matches) > 1 or (matches and matches[0]["loja_sku"] not in (None, row["sku"])):
+            raise ValueError(f"Há mais de um cadastro possível para {row['sku']} ({row['name']}).")
+        if matches:
+            product_id = matches[0]["id"]
+            db.execute("UPDATE catalog.produtos SET loja_sku = ? WHERE id = ?", (row["sku"], product_id))
+        else:
+            product_id = db.execute("""
+                INSERT INTO catalog.produtos (nome, descricao, condicao, preco, estoque, loja_sku)
+                VALUES (?, ?, 'novo', ?, ?, ?)
+            """, (row["name"], row["name"], row["price_cents"] / 100, row["stock"], row["sku"])).lastrowid
+        db.execute("UPDATE products SET bot_product_id = ? WHERE id = ?", (product_id, row["id"]))
+
+
+def local_product_id(db, item):
+    # A tabela antiga sustenta as referências do histórico. O estoque fica em catalog.produtos.
+    row = db.execute("SELECT id FROM products WHERE bot_product_id = ?", (item["id"],)).fetchone()
+    if row:
+        return row["id"]
+    return db.execute("""
+        INSERT INTO products (sku, name, price_cents, stock, bot_product_id)
+        VALUES ('@catalog:' || lower(hex(randomblob(16))), ?, ?, 0, ?)
+    """, (item["name"], item["price_cents"], item["id"])).lastrowid

@@ -1,0 +1,22 @@
+{
+  "ambiente": "homologacao",
+  "certificado": "/caminho/para/certificado-da-loja.pfx",
+  "emitente": {
+    "cnpj": "", "razao_social": "", "ie": "",
+    "logradouro": "", "numero": "", "bairro": "", "cep": ""
+  },
+  "nfce": {
+    "serie": null, "primeiro_numero": null,
+    "regime_ibs_cbs": "",
+    "produtos": {
+      "CODIGO-DO-PRODUTO": {"origem": "", "gtin": "", "unidade": ""}
+    },
+    "aliquotas_por_mes": {"2027-03": {"IBS": "", "CBS": ""}}
+  },
+  "nfse": {
+    "serie": null, "primeiro_numero": null, "inscricao_municipal": "",
+    "leiaute": "20261208",
+    "regime": {"opSimpNac": 3, "regApTribSN": null, "regEspTrib": null, "regApIBSCBSSN": null},
+    "tributos": {"pTotTribSN": "", "tribISSQN": null, "tpRetISSQN": null, "piscofins_cst": ""}
+  }
+}

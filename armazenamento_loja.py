@@ -2,10 +2,12 @@ from pathlib import Path
 
 
 CATALOG_PRODUCTS = """
-    SELECT id, COALESCE(loja_sku, '') AS sku, nome AS name, descricao AS description,
+    SELECT p.id, COALESCE(loja_sku, '') AS sku, nome AS name, descricao AS description,
            condicao AS condition, CAST(ROUND(preco * 100) AS INTEGER) AS price_cents,
-           estoque AS stock, loja_revision AS revision
-    FROM catalog.produtos WHERE ativo = 1
+           estoque AS stock, loja_revision AS revision,
+           local.cost_cents, COALESCE(local.fiscal_codes, '{}') AS fiscal_codes
+    FROM catalog.produtos p LEFT JOIN main.products local ON local.bot_product_id = p.id
+    WHERE p.ativo = 1
 """
 
 

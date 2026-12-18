@@ -31,21 +31,23 @@ def texto_curto(texto, limite):
     return recorte if recorte == compactado else recorte[:-1].rstrip() + "…"
 
 
-def link_orcamento(ordem, emissao):
+def link_orcamento(ordem, emissao, *, venda=False):
     numero = numero_whatsapp(ordem["phone"])
     documento = ordem["document"]
     itens = quote_items(documento)
     if not numero or not itens:
         return ""
-    equipamento = " · ".join(filter(None, (
-        ordem["equipment"], documento.get("brand"), documento.get("model"),
-    )))
+    codigo = "OV" if venda else "OS"
     cabecalho = [
         f"Olá, {texto_curto(ordem['customer'], 100)}!",
-        f"*Orçamento OS {ordem['id']:05d} · {NOME_LOJA} {COMPLEMENTO_LOJA}*",
-        f"Equipamento: {texto_curto(equipamento, 240)}",
+        f"*Orçamento {codigo} {ordem['id']:05d} · {NOME_LOJA} {COMPLEMENTO_LOJA}*",
         f"Emissão: {emissao}",
     ]
+    if not venda:
+        equipamento = " · ".join(filter(None, (
+            ordem["equipment"], documento.get("brand"), documento.get("model"),
+        )))
+        cabecalho.insert(2, f"Equipamento: {texto_curto(equipamento, 240)}")
     if ordem.get("work_needed"):
         cabecalho.append(f"Serviço previsto: {texto_curto(ordem['work_needed'], 700)}")
     subtotal = sum(total_item(item) for item in itens)

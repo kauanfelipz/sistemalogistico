@@ -12,6 +12,10 @@ from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 import comissoes
+import faturamento
+import fiscal
+import emissao_fiscal as emissao
+import fcntl
 from acesso_rede import COOKIE, LanAccess, local_network
 from assistente_os import DraftError, gemini_config, generate_draft
 from armazenamento_loja import (
@@ -19,7 +23,7 @@ from armazenamento_loja import (
 )
 from identidade import COMPLEMENTO_LOJA, NOME_LOJA
 from impressora import ErroImpressao, imprimir_etiqueta
-from ordem_documento import MAX_CARD_INSTALLMENTS, quote_items, render_document, total_item
+from ordem_documento import MAX_CARD_INSTALLMENTS, quote_items, render_document, render_sales_quote, total_item
 from relatorio_comissoes import download_pdf, render_report
 from whatsapp_orcamento import link_orcamento, numero_whatsapp
 
@@ -43,6 +47,27 @@ CREATE TABLE IF NOT EXISTS orders (
     condition_notes TEXT NOT NULL,
     work_needed TEXT NOT NULL DEFAULT '',
     stage TEXT NOT NULL DEFAULT 'Recebida',
+    revision INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS customers (
+    id INTEGER PRIMARY KEY, name TEXT NOT NULL, phone TEXT NOT NULL DEFAULT '',
+    customer_doc TEXT NOT NULL DEFAULT '', address TEXT NOT NULL DEFAULT '',
+    request_key TEXT UNIQUE, revision INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS customer_lookup ON customers(name COLLATE NOCASE, phone);
+CREATE TABLE IF NOT EXISTS customer_orders (
+    order_id INTEGER PRIMARY KEY REFERENCES orders(id),
+    customer_id INTEGER NOT NULL REFERENCES customers(id)
+);
+CREATE INDEX IF NOT EXISTS customer_history ON customer_orders(customer_id, order_id);
+CREATE TABLE IF NOT EXISTS sales_quotes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    request_key TEXT NOT NULL UNIQUE,
+    issued_on TEXT NOT NULL,
+    customer TEXT NOT NULL,
+    phone TEXT NOT NULL,
+    content TEXT NOT NULL,
+    total_cents INTEGER NOT NULL,
     revision INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS order_documents (
@@ -83,7 +108,7 @@ CREATE TABLE IF NOT EXISTS sale_lines (
     discount_cents INTEGER NOT NULL DEFAULT 0 CHECK (discount_cents BETWEEN 0 AND quantity * price_cents),
     PRIMARY KEY (sale_id, product_id)
 );
-""" + comissoes.SCHEMA
+""" + comissoes.SCHEMA + faturamento.SCHEMA + fiscal.SCHEMA
 
 ORDER_FIELDS = (
     "id, customer, phone, equipment, received_on, condition_notes, work_needed, stage, revision"
@@ -157,6 +182,8 @@ def order(db, order_id):
     entry = one(db, f"SELECT {ORDER_FIELDS} FROM orders WHERE id = ?", (order_id,), "OS não encontrada.")
     detail = db.execute("SELECT content FROM order_documents WHERE order_id = ?", (order_id,)).fetchone()
     entry["document"] = json.loads(detail["content"]) if detail else {}
+    entry["fiscal_documents"] = fiscal.documents(db, "orders", order_id)
+    entry["emission"] = fiscal_status(db, "NFSe", order_id)
     if not quote_items(entry["document"]):
         entry["quote_whatsapp"] = "no_items"
     else:
@@ -166,6 +193,49 @@ def order(db, order_id):
         (order_id,),
     ) or [{"stage": entry["stage"], "changed_at": None}]
     return entry
+
+
+def customer_record(db, customer_id):
+    return one(db, "SELECT id,name,phone,customer_doc,address,revision FROM customers WHERE id=?",
+               (customer_id,), "Cliente não encontrado.")
+
+
+def save_customer(db, data, customer_id=None):
+    fields = (string(data, "name", "o nome do cliente", 100, required=True),
+              string(data, "phone", "o telefone", 35), string(data, "customer_doc", "o CPF/CNPJ", 30),
+              string(data, "address", "o endereço", 250))
+    if customer_id is None:
+        key = string(data, "request_key", "a chave do cadastro", 80, required=True)
+        db.execute("""INSERT INTO customers(name,phone,customer_doc,address,request_key)
+                      VALUES(?,?,?,?,?) ON CONFLICT(request_key) DO NOTHING""", (*fields, key))
+        customer_id = db.execute("SELECT id FROM customers WHERE request_key=?", (key,)).fetchone()[0]
+    else:
+        revision = integer(data, "revision", "A revisão", 1)
+        if not db.execute("""UPDATE customers SET name=?,phone=?,customer_doc=?,address=?,revision=revision+1
+                             WHERE id=? AND revision=?""", (*fields, customer_id, revision)).rowcount:
+            raise Problem("Cadastro alterado em outra tela. Reabra o cliente antes de salvar.", 409)
+    return customer_record(db, customer_id)
+
+
+def customer_from_history(db, name, phone, doc, address):
+    if phone or doc:
+        matches = db.execute("""SELECT id FROM customers WHERE name=? COLLATE NOCASE AND phone=?
+                                AND customer_doc=? LIMIT 2""", (name, phone, doc)).fetchall()
+        if len(matches) == 1:
+            return matches[0][0]
+    return db.execute("INSERT INTO customers(name,phone,customer_doc,address) VALUES(?,?,?,?)",
+                      (name, phone, doc, address)).lastrowid
+
+
+def link_previous_customers(db):
+    for row in db.execute("""SELECT o.id,o.customer,o.phone,d.content FROM orders o
+                             LEFT JOIN customer_orders c ON c.order_id=o.id
+                             LEFT JOIN order_documents d ON d.order_id=o.id
+                             WHERE c.order_id IS NULL ORDER BY o.id DESC""").fetchall():
+        detail = json.loads(row["content"] or "{}")
+        customer_id = customer_from_history(db, row["customer"], row["phone"],
+                                          detail.get("customer_doc", ""), detail.get("address", ""))
+        db.execute("INSERT INTO customer_orders VALUES(?,?)", (row["id"], customer_id))
 
 
 def reception(db, data):
@@ -181,17 +251,25 @@ def reception(db, data):
         raise Problem("Informe uma data de entrada válida.") from None
     brand = string(data, "brand", "A marca", 100)
     model = string(data, "model", "O modelo", 100)
+    if data.get("customer_id") is not None:
+        customer_id = integer(data, "customer_id", "o cliente", 1)
+    else:
+        name = string(data, "customer", "o nome do cliente", 100, required=True)
+        phone = string(data, "phone", "o telefone", 35)
+        customer_id = db.execute("INSERT INTO customers(name,phone) VALUES(?,?)", (name, phone)).lastrowid
+    customer = customer_record(db, customer_id)
     inserted = db.execute(
         """INSERT INTO orders (request_key, customer, phone, equipment, received_on, condition_notes)
            VALUES (?, ?, ?, ?, ?, ?)""",
-        (key, string(data, "customer", "o nome do cliente", 100, required=True),
-         string(data, "phone", "o telefone", 35),
+        (key, customer["name"], customer["phone"],
          string(data, "equipment", "o equipamento", 150, required=True), received,
          string(data, "condition_notes", "as observações de entrada", 2000)),
     )
     order_id = inserted.lastrowid
-    if brand or model:
-        save_order_document(db, order_id, {"brand": brand, "model": model})
+    db.execute("INSERT INTO customer_orders VALUES(?,?)", (order_id, customer_id))
+    if brand or model or customer["customer_doc"] or customer["address"]:
+        save_order_document(db, order_id, {"brand": brand, "model": model,
+                            "customer_doc": customer["customer_doc"], "address": customer["address"]})
     db.execute("INSERT INTO order_stage_events (order_id, stage, changed_at) VALUES (?, ?, ?)",
                (order_id, STAGES[0], now().isoformat(timespec="seconds")))
     return order(db, order_id)
@@ -236,6 +314,8 @@ def update_order(db, order_id, data):
     )
     record_stage_change(db, current, stage)
     if detail is not None:
+        if "fiscal_codes" not in detail and "fiscal_codes" in current["document"]:
+            detail["fiscal_codes"] = current["document"]["fiscal_codes"]
         save_order_document(db, order_id, detail)
     return order(db, order_id)
 
@@ -259,10 +339,18 @@ def validate_order_document(detail):
     }
     result = {key: string(detail, key, label, length) for key, (label, length) in fields.items()}
     result["kind"] = choice(detail, "kind", "o tipo de manutenção", ("equipment", "vehicle"))
+    if "fiscal_codes" in detail:
+        result["fiscal_codes"] = fiscal.validate_codes(detail["fiscal_codes"], fiscal.SERVICE_CODES)
+    return validate_quote(detail, result)
+
+
+def validate_quote(detail, result, *, products_only=False):
     result["quote_days"] = integer(detail, "quote_days", "A validade em dias úteis", 0, 365)
     items = detail.get("items")
     if not isinstance(items, list) or len(items) > 60:
-        raise Problem("A OS aceita até 60 itens de serviço ou componente.")
+        raise Problem("O orçamento aceita até 60 itens.")
+    if products_only and not items:
+        raise Problem("Adicione pelo menos um produto.")
     result["items"] = []
     for item in items:
         if not isinstance(item, dict):
@@ -270,9 +358,18 @@ def validate_order_document(detail):
         name = string(item, "name", "a descrição do item", 350, required=True)
         quantity = integer(item, "quantity_milli", "A quantidade em milésimos", 1, 9_999_999)
         unit = integer(item, "price_cents", "O valor unitário em centavos", 0)
-        result["items"].append({"name": name, "quantity_milli": quantity, "price_cents": unit})
+        line = {"name": name, "quantity_milli": quantity, "price_cents": unit}
+        if products_only or item.get("product_id") is not None:
+            line["product_id"] = integer(item, "product_id", "O identificador do produto", 1, 2**53 - 1)
+            if quantity % 1000:
+                raise Problem("Informe uma quantidade inteira para produtos do catálogo.")
+        if not products_only and item.get("fiscal_kind"):
+            line["fiscal_kind"] = choice(item, "fiscal_kind", "o tipo de item", ("part", "service"))
+            if "product_id" in line and line["fiscal_kind"] != "part":
+                raise Problem("Produtos do catálogo devem ser classificados como peças ou produtos.")
+        result["items"].append(line)
     result["service_price_cents"] = None
-    if detail.get("service_price_cents") is not None:
+    if not products_only and detail.get("service_price_cents") is not None:
         result["service_price_cents"] = integer(detail, "service_price_cents", "O valor do serviço em centavos", 0)
     subtotal = sum(total_item(item) for item in quote_items(result))
     result["discount_cents"] = integer(detail, "discount_cents", "O desconto em centavos", 0)
@@ -290,8 +387,47 @@ def validate_order_document(detail):
     return result
 
 
+def sales_quote(db, quote_id):
+    entry = one(db, "SELECT * FROM sales_quotes WHERE id = ?", (quote_id,), "Orçamento não encontrado.")
+    entry["document"] = json.loads(entry.pop("content"))
+    entry.pop("request_key")
+    entry["quote_whatsapp"] = "available" if numero_whatsapp(entry["phone"]) else "no_phone"
+    return entry
+
+
+def save_sales_quote(db, data, quote_id=None):
+    if quote_id is None:
+        key = string(data, "request_key", "a chave do orçamento", 80, required=True)
+        existing = db.execute("SELECT id FROM sales_quotes WHERE request_key = ?", (key,)).fetchone()
+        if existing:
+            return sales_quote(db, existing["id"])
+    else:
+        current = sales_quote(db, quote_id)
+        if integer(data, "revision", "A revisão", 1) != current["revision"]:
+            raise Problem("O orçamento mudou em outra tela. Reabra antes de salvar.", 409)
+    customer = string(data, "customer", "o nome do cliente", 100, required=True)
+    phone = string(data, "phone", "o telefone", 35)
+    document = validate_quote(data, {
+        "customer_doc": string(data, "customer_doc", "O CPF/CNPJ", 30),
+        "payment_terms": string(data, "payment_terms", "As condições de pagamento", 2500),
+    }, products_only=True)
+    total = sum(total_item(item) for item in document["items"]) - document["discount_cents"]
+    fields = (customer, phone, json.dumps(document, ensure_ascii=False), total)
+    if quote_id is None:
+        quote_id = db.execute(
+            """INSERT INTO sales_quotes (customer, phone, content, total_cents, issued_on, request_key)
+               VALUES (?, ?, ?, ?, ?, ?)""", (*fields, now().date().isoformat(), key),
+        ).lastrowid
+    else:
+        db.execute("""UPDATE sales_quotes SET customer = ?, phone = ?, content = ?, total_cents = ?,
+                      revision = revision + 1 WHERE id = ?""", (*fields, quote_id))
+    return sales_quote(db, quote_id)
+
+
 def product(db, product_id):
-    return one(db, CATALOG_PRODUCTS + " AND id = ?", (product_id,), "Produto não encontrado.")
+    item = one(db, CATALOG_PRODUCTS + " AND p.id = ?", (product_id,), "Produto não encontrado.")
+    item["fiscal_codes"] = json.loads(item["fiscal_codes"])
+    return item
 
 
 def save_product(db, data, product_id=None):
@@ -307,6 +443,7 @@ def save_product(db, data, product_id=None):
     data.setdefault("condition", current["condition"] if current else "novo")
     description = string(data, "description", "a descrição do produto", 5000, required=True)
     condition = choice(data, "condition", "a condição do produto", ("novo", "usado"))
+    codes = fiscal.validate_codes(data["fiscal_codes"], fiscal.PRODUCT_CODES) if "fiscal_codes" in data else None
     values = (sku, name, description, condition, price, stock)
     if sku and db.execute(
         "SELECT 1 FROM catalog.produtos WHERE loja_sku = ? AND id IS NOT ?", (sku, product_id),
@@ -325,7 +462,18 @@ def save_product(db, data, product_id=None):
         )
         if not result.rowcount:
             raise Problem("O preço está abaixo do mínimo interno cadastrado.", 409)
-    return product(db, product_id)
+    item = product(db, product_id)
+    if "cost_cents" in data:
+        cost = data["cost_cents"]
+        if cost is not None:
+            cost = integer(data, "cost_cents", "O custo em centavos", 0)
+        if cost != item["cost_cents"]:
+            db.execute("UPDATE products SET cost_cents = ? WHERE id = ?", (cost, local_product_id(db, item)))
+            item["cost_cents"] = cost
+    if codes is not None and codes != item["fiscal_codes"]:
+        db.execute("UPDATE products SET fiscal_codes = ? WHERE id = ?", (json.dumps(codes), local_product_id(db, item)))
+        item["fiscal_codes"] = codes
+    return item
 
 
 def migrate_sale_discounts(db):
@@ -353,13 +501,17 @@ def sale(db, sale_id):
     )
     result["lines"] = rows(
         db, """SELECT l.sku, l.name, l.quantity, l.price_cents, l.catalog_price_cents,
-                    l.discount_cents, e.rate,
+                    l.discount_cents, l.cost_cents, l.fiscal_codes, e.rate,
                     e.amount_cents AS commission_cents, e.voided_at
                 FROM sale_lines l LEFT JOIN commission_entries e
                     ON e.sale_id = l.sale_id AND e.product_id = l.product_id
                 WHERE l.sale_id = ? ORDER BY l.name""",
         (sale_id,),
     )
+    for line in result["lines"]:
+        line["fiscal_codes"] = json.loads(line["fiscal_codes"])
+    result["fiscal_documents"] = fiscal.documents(db, "sales", sale_id)
+    result["emission"] = fiscal_status(db, "65", sale_id)
     return result
 
 
@@ -421,10 +573,10 @@ def register_sale(db, data):
         ledger_id = local_product_id(db, item)
         db.execute(
             """INSERT INTO sale_lines (sale_id, product_id, sku, name, quantity, price_cents,
-                                       catalog_price_cents, discount_cents)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                                       catalog_price_cents, discount_cents, cost_cents, fiscal_codes)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (sale_id, ledger_id, item["sku"] or f'#{item["id"]}', item["name"], quantity,
-             unit_price, item["price_cents"], line_discount),
+             unit_price, item["price_cents"], line_discount, item["cost_cents"], json.dumps(item["fiscal_codes"])),
         )
         db.execute(
             "UPDATE catalog.produtos SET estoque = estoque - ? WHERE id = ?",
@@ -604,6 +756,135 @@ def import_commissions(db, data):
     return {"seller_id": account["id"], "imported": imported, "already_imported": len(entries) - imported}
 
 
+def finance_date(value, label, *, month=False):
+    try:
+        normalized = value + "-01" if month else value
+        if date.fromisoformat(normalized).isoformat() != normalized:
+            raise ValueError()
+    except (TypeError, ValueError):
+        raise Problem(f"Informe {label} válido.") from None
+    return value
+
+
+def finance_payment_date(data):
+    paid_on = data.get("paid_on")
+    if paid_on is not None:
+        finance_date(paid_on, "um dia de pagamento")
+        if paid_on > now().date().isoformat():
+            raise Problem("A data de pagamento não pode estar no futuro.")
+    return paid_on
+
+
+def check_finance_revision(data, current):
+    if integer(data, "revision", "A revisão", 0) != current:
+        raise Problem("O lançamento mudou em outra tela. Atualize o faturamento antes de editar.", 409)
+
+
+def save_order_charge(db, order_id, data):
+    current = one(db, """
+        SELECT o.stage, COALESCE(c.revision, 0) AS revision
+        FROM orders o LEFT JOIN order_charges c ON c.order_id = o.id WHERE o.id = ?
+    """, (order_id,), "OS não encontrada.")
+    check_finance_revision(data, current["revision"])
+    if not current["revision"] and current["stage"] == "Cancelada":
+        raise Problem("A OS está cancelada.", 409)
+    amount = integer(data, "amount_cents", "O valor em centavos", 1, faturamento.MAX_AMOUNT)
+    due_on = data.get("due_on")
+    if due_on is not None:
+        finance_date(due_on, "um vencimento")
+    paid_on = finance_payment_date(data)
+    payment = choice(data, "payment", "a forma de pagamento", PAYMENTS) if paid_on else None
+    db.execute("""
+        INSERT INTO order_charges (order_id, amount_cents, due_on, paid_on, payment)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(order_id) DO UPDATE SET amount_cents = excluded.amount_cents,
+            due_on = excluded.due_on, paid_on = excluded.paid_on, payment = excluded.payment,
+            revision = order_charges.revision + 1
+    """, (order_id, amount, due_on, paid_on, payment))
+    return {"order_id": order_id, "revision": current["revision"] + 1}
+
+
+def save_employee(db, data):
+    name = " ".join(string(data, "name", "o nome do funcionário", 100, required=True).split())
+    db.execute("INSERT INTO employees (name, name_key) VALUES (?, ?) ON CONFLICT(name_key) DO NOTHING",
+               (name, name.casefold()))
+    return dict(db.execute("SELECT id, name FROM employees WHERE name_key = ?", (name.casefold(),)).fetchone())
+
+
+def save_payable(db, data, payable_id=None):
+    current = None
+    if payable_id is None:
+        key = string(data, "request_key", "a chave do lançamento", 80, required=True)
+        existing = db.execute("SELECT id FROM payables WHERE request_key = ?", (key,)).fetchone()
+        if existing:
+            return dict(existing)
+    else:
+        current = one(db, "SELECT * FROM payables WHERE id = ?", (payable_id,), "Despesa não encontrada.")
+        check_finance_revision(data, current["revision"])
+    fixed_cost_id = current["fixed_cost_id"] if current else None
+    modality = choice({"modality": data.get("modality", "one_off")}, "modality", "a modalidade", ("one_off", "fixed"))
+    category = choice(data, "category", "a categoria", ("bill", "salary"))
+    employee_id = competence = None
+    if category == "salary":
+        employee_id = integer(data, "employee_id", "O código do funcionário", 1)
+        one(db, "SELECT id FROM employees WHERE id = ?", (employee_id,), "Funcionário não encontrado.")
+        competence = finance_date(data.get("competence"), "o mês de referência", month=True)
+        if db.execute("""
+            SELECT 1 FROM payables WHERE category = 'salary' AND employee_id = ?
+                AND competence = ? AND id IS NOT ?
+        """, (employee_id, competence, payable_id)).fetchone():
+            raise Problem("Já existe um salário para esse funcionário nesse mês.", 409)
+    description = string(data, "description", "a descrição da despesa", 150, required=category == "bill")
+    amount = integer(data, "amount_cents", "O valor em centavos", 1, faturamento.MAX_AMOUNT)
+    due_on = finance_date(data.get("due_on"), "um vencimento")
+    paid_on = finance_payment_date(data)
+    if fixed_cost_id and (category, employee_id, competence) != (
+        current["category"], current["employee_id"], current["competence"]
+    ):
+        raise Problem("A categoria, o funcionário e o mês de referência fazem parte do custo fixo.", 409)
+    if modality == "fixed" and not fixed_cost_id:
+        if employee_id and db.execute("""
+            SELECT 1 FROM fixed_costs WHERE employee_id = ? AND category = 'salary' AND ended = 0
+        """, (employee_id,)).fetchone():
+            raise Problem("Já existe um salário fixo ativo para esse funcionário.", 409)
+        due_month = faturamento.month_number(due_on)
+        offset = faturamento.month_number(competence) - due_month if competence else 0
+        fixed_cost_id = db.execute("""
+            INSERT INTO fixed_costs (category, description, employee_id, amount_cents, due_day, next_month, competence_offset)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (category, description, employee_id, amount, int(due_on[-2:]), due_month + 1, offset)).lastrowid
+    values = (category, description, employee_id, competence, amount, due_on, paid_on)
+    if payable_id is None:
+        payable_id = db.execute("""
+            INSERT INTO payables (category, description, employee_id, competence, amount_cents, due_on,
+                                  paid_on, fixed_cost_id, request_key)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (*values, fixed_cost_id, key)).lastrowid
+    else:
+        db.execute("""
+            UPDATE payables SET category = ?, description = ?, employee_id = ?, competence = ?,
+                amount_cents = ?, due_on = ?, paid_on = ?, fixed_cost_id = ?, revision = revision + 1 WHERE id = ?
+        """, (*values, fixed_cost_id, payable_id))
+    return {"id": payable_id}
+
+
+def update_fixed_cost(db, cost_id, data):
+    plan = one(db, "SELECT * FROM fixed_costs WHERE id = ?", (cost_id,), "Custo fixo não encontrado.")
+    check_finance_revision(data, plan["revision"])
+    if plan["ended"]:
+        raise Problem("Este custo fixo já foi encerrado.", 409)
+    status = choice(data, "status", "a situação do custo fixo", ("active", "ended"))
+    description = string(data, "description", "a descrição da despesa", 150, required=plan["category"] == "bill")
+    amount = integer(data, "amount_cents", "O valor em centavos", 1, faturamento.MAX_AMOUNT)
+    day = integer(data, "due_day", "O dia do vencimento", 1, 31)
+    faturamento.generate_fixed_costs(db, now().date().isoformat())
+    db.execute("""
+        UPDATE fixed_costs SET description = ?, amount_cents = ?, due_day = ?,
+            ended = ?, revision = revision + 1 WHERE id = ?
+    """, (description, amount, day, status == "ended", cost_id))
+    return {"id": cost_id}
+
+
 def dispatch(db, method, path, query, data):
     if method == "GET":
         if path == "/api/config":
@@ -626,29 +907,75 @@ def dispatch(db, method, path, query, data):
         if path == "/api/order-stages":
             counts = dict(db.execute("SELECT stage, COUNT(*) FROM orders GROUP BY stage"))
             return [{"stage": stage, "count": counts.get(stage, 0)} for stage in STAGES]
+        if path == "/api/customers":
+            return rows(db, """SELECT id,name,phone,customer_doc,address,revision FROM customers
+                               ORDER BY name COLLATE NOCASE,id""")
         if path == "/api/products":
-            return rows(db, CATALOG_PRODUCTS + " ORDER BY nome COLLATE NOCASE, id")
+            items = rows(db, CATALOG_PRODUCTS + " ORDER BY nome COLLATE NOCASE, p.id")
+            for item in items:
+                item["fiscal_codes"] = json.loads(item["fiscal_codes"])
+            return items
         if path == "/api/sales":
             return rows(
                 db, f"""SELECT v.id, v.sold_at, v.payment, v.total_cents, attribution.seller
                         FROM sales v LEFT JOIN ({comissoes.SALES_ATTRIBUTION}) attribution
                             ON attribution.sale_id = v.id ORDER BY v.id DESC""",
             )
+        if path == "/api/sales-quotes":
+            return rows(db, "SELECT id, issued_on, customer, total_cents FROM sales_quotes ORDER BY id DESC")
         if path == "/api/sellers":
             return rows(db, comissoes.BALANCES)
+        if path == "/api/billing":
+            today = now().date().isoformat()
+            month = query.get("month", [today[:7]])[0]
+            finance_date(month, "o mês do faturamento", month=True)
+            db.execute("BEGIN")
+            if faturamento.fixed_costs_due(db, today):
+                db.rollback()
+                db.execute("BEGIN IMMEDIATE")
+                faturamento.generate_fixed_costs(db, today)
+            return faturamento.report(db, month)
     if method == "POST":
         actions = {
-            "/api/orders": reception, "/api/products": save_product, "/api/sales": register_sale,
+            "/api/customers": save_customer, "/api/orders": reception, "/api/products": save_product, "/api/sales": register_sale,
             "/api/sellers": save_seller, "/api/commission-payments": register_commission_payment,
             "/api/commission-import": import_commissions,
             "/api/commission-settlements": close_commission_period,
             "/api/commission-reimbursements": register_commission_reimbursement,
+            "/api/employees": save_employee, "/api/payables": save_payable,
+            "/api/sales-quotes": save_sales_quote,
         }
         if path in actions:
             return actions[path](db, data)
+    customer_match = re.fullmatch(r"/api/customers/([1-9][0-9]{0,14})", path)
+    if customer_match:
+        customer_id = int(customer_match[1])
+        if method == "PUT":
+            return save_customer(db, data, customer_id)
+        if method == "GET":
+            customer = customer_record(db, customer_id)
+            customer["orders"] = rows(db, """SELECT o.id,o.equipment,o.received_on,o.stage FROM orders o
+                JOIN customer_orders c ON c.order_id=o.id WHERE c.customer_id=? ORDER BY o.id DESC""", (customer_id,))
+            return customer
+    quote_match = re.fullmatch(r"/api/sales-quotes/([1-9][0-9]{0,14})", path)
+    if quote_match:
+        quote_id = int(quote_match[1])
+        if method == "GET":
+            return sales_quote(db, quote_id)
+        if method == "PUT":
+            return save_sales_quote(db, data, quote_id)
     stage_match = re.fullmatch(r"/api/orders/([1-9][0-9]{0,14})/stage", path)
     if method == "PUT" and stage_match:
         return update_order_stage(db, int(stage_match[1]), data)
+    charge_match = re.fullmatch(r"/api/orders/([1-9][0-9]{0,14})/charge", path)
+    if method == "PUT" and charge_match:
+        return save_order_charge(db, int(charge_match[1]), data)
+    payable_match = re.fullmatch(r"/api/payables/([1-9][0-9]{0,14})", path)
+    if method == "PUT" and payable_match:
+        return save_payable(db, data, int(payable_match[1]))
+    fixed_cost_match = re.fullmatch(r"/api/fixed-costs/([1-9][0-9]{0,14})", path)
+    if method == "PUT" and fixed_cost_match:
+        return update_fixed_cost(db, int(fixed_cost_match[1]), data)
     match = re.fullmatch(r"/api/(orders|sales|products|sellers|commission-entries)/([1-9][0-9]{0,14})", path)
     if match:
         kind, identifier = match.groups()
@@ -662,6 +989,105 @@ def dispatch(db, method, path, query, data):
         if method == "PUT" and kind == "commission-entries":
             return void_commission(db, identifier, data)
     raise Problem("Página não encontrada.", 404)
+
+
+def issue_note(database, origin, identifier, action, data):
+    model = "65" if origin == "sales" else "NFSe"
+    cfg = emissao.settings()
+    env = emissao.ENV[cfg["ambiente"]]
+    if data.get("environment") != env:
+        raise Problem("O ambiente fiscal mudou. Recarregue a página antes de emitir.", 409)
+    # O lock vale entre processos que compartilham o banco e é liberado também após uma queda.
+    with open(str(database) + ".fiscal.lock", "a+b") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Problem("Outra emissão ou consulta está em andamento. Tente novamente.", 409) from None
+        with connect(database, write=True) as db:
+            record = (sale if origin == "sales" else order)(db, identifier)
+            existing = db.execute("""SELECT * FROM fiscal_issues WHERE model=? AND environment=? AND origin_id=?""",
+                                  (model, env, identifier)).fetchone()
+            if existing and existing["state"] == "autorizada":
+                return {"state": "autorizada", "message": existing["message"], "documents": record["fiscal_documents"]}
+            if any(d["environment"] == env and (d["model"] == model or (model == "65" and d["model"] == "55"))
+                   for d in record["fiscal_documents"]):
+                raise Problem("Já existe uma nota deste tipo vinculada ao registro neste ambiente.", 409)
+            if action == "consultar" and not existing:
+                raise Problem("Ainda não há envio registrado para este ambiente.")
+            if existing and action == "emitir" and existing["state"] == "pendente":
+                action = "consultar"
+            try:
+                from pynfsenacional.documentos import cnpj_valido
+                issuer = cfg["emitente"]["cnpj"]
+                if not cnpj_valido(issuer) or not re.fullmatch(r"[A-Z0-9]{12}[0-9]{2}", issuer):
+                    raise Problem("Configure o CNPJ do emitente sem pontuação.")
+                if existing and issuer != existing["issuer"]:
+                    raise Problem("O CNPJ configurado é diferente do CNPJ do envio original.")
+                if not existing or (action == "emitir" and existing["state"] == "rejeitada"):
+                    section = cfg["nfce" if model == "65" else "nfse"]
+                    series = existing["series"] if existing else int(emissao.required(section, "serie"))
+                    first = int(emissao.required(section, "primeiro_numero"))
+                    max_series, max_number = (999, 999999999) if model == "65" else (49999, 999999999999999)
+                    if not 1 <= series <= max_series or not 1 <= first <= max_number:
+                        raise Problem("Confira a série e o primeiro número na configuração fiscal.")
+                    last = db.execute("SELECT MAX(number) FROM fiscal_issues WHERE model=? AND environment=? AND issuer=? AND series=?",
+                                      (model, env, issuer, series)).fetchone()[0] or 0
+                    number = existing["number"] if existing else max(first, last + 1)
+                    if number > max_number:
+                        raise Problem("A numeração desta série foi esgotada.")
+                    builder = emissao.goods_xml if model == "65" else emissao.service_xml
+                    signed = builder(cfg, record, data, series, number, now())
+                    db.execute("""INSERT INTO fiscal_issues(model,environment,issuer,series,number,origin_id,signed,state,message)
+                                  VALUES(?,?,?,?,?,?,?,'pendente','Envio iniciado. Consulte o resultado.')
+                                  ON CONFLICT(model,environment,origin_id) DO UPDATE SET signed=excluded.signed,
+                                  state=excluded.state,message=excluded.message""", (model,env,issuer,series,number,identifier,signed))
+                else:
+                    signed = existing["signed"]
+                    if action == "emitir":
+                        # Reenvio após consulta negativa: mesmos bytes, chave, série e número.
+                        db.execute("UPDATE fiscal_issues SET state='pendente' WHERE id=?", (existing["id"],))
+            except ImportError:
+                raise Problem("Instale as dependências de requirements.txt no Python que executa a loja.", 503) from None
+            except (ValueError, KeyError, OSError, TypeError) as error:
+                if isinstance(error, fiscal.FiscalError):
+                    raise
+                if isinstance(error, KeyError):
+                    raise Problem(f"Preencha o campo fiscal {error.args[0]}.") from None
+                raise Problem("Confira o certificado A1, a senha e os valores da configuração fiscal.") from None
+            except Exception as error:
+                if error.__class__.__module__.startswith(("erpbrasil.", "cryptography.", "signxml.")):
+                    raise Problem("Não foi possível assinar. Confira o certificado A1 e a senha no servidor.") from None
+                raise
+        # A identidade e os bytes assinados já estão gravados. Nenhum lock de escrita do SQLite durante a rede.
+        try:
+            state, message, xml = emissao.send(cfg, model, signed, action == "consultar")
+            if xml is not None:
+                parsed = fiscal.parse_document(xml)
+                if parsed["model"] != model or parsed["environment"] != env:
+                    raise fiscal.FiscalError("O ambiente ou o modelo do XML recebido diverge da solicitação.")
+        except Exception as error:
+            state, xml = "pendente", None
+            message = str(error) if isinstance(error, fiscal.FiscalError) else "Sem confirmação da autoridade fiscal. Confira a conexão e o certificado e consulte o envio."
+        with connect(database, write=True) as db:
+            docs = (fiscal.attach_document(db, origin, identifier, xml) if xml is not None
+                    else fiscal.documents(db, origin, identifier))
+            document_id = next((doc["id"] for doc in docs if xml is not None and doc["key"] == parsed["key"]
+                                and doc["environment"] == env), None)
+            db.execute("UPDATE fiscal_issues SET state=?, message=?, document_id=? WHERE model=? AND environment=? AND origin_id=?",
+                       (state, message[:2000], document_id, model, env, identifier))
+            if document_id:
+                docs = fiscal.documents(db, origin, identifier)
+            return {"state": state, "message": message[:2000], "documents": docs}
+
+
+def fiscal_status(db, model, identifier):
+    try:
+        env = emissao.ENV[emissao.settings()["ambiente"]]
+    except fiscal.FiscalError as error:
+        return {"message": str(error), "state": "configurar"}
+    row = db.execute("SELECT state,message FROM fiscal_issues WHERE model=? AND origin_id=? AND environment=?",
+                     (model, identifier, env)).fetchone()
+    return {"environment": env, **(dict(row) if row else {"state": "nova", "message": ""})}
 
 
 def print_order(database, order_id, data):
@@ -755,17 +1181,21 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == "GET" and path.path in assets:
                 filename, mime = assets[path.path]
                 return self.respond(200, (ROOT / "public" / filename).read_bytes(), f"{mime}; charset=utf-8")
-            document_match = re.fullmatch(r"/os/([1-9][0-9]{0,14})(/whatsapp)?", path.path)
+            fiscal_match = re.fullmatch(r"/api/(sales|orders)/([1-9][0-9]{0,14})/fiscal(?:/([1-9][0-9]{0,14}))?", path.path)
+            if fiscal_match:
+                return self.handle_fiscal(*fiscal_match.groups())
+            document_match = re.fullmatch(r"/(os|orcamentos-venda)/([1-9][0-9]{0,14})(/whatsapp)?", path.path)
             if self.command == "GET" and document_match:
+                is_sale = document_match[1] == "orcamentos-venda"
                 with connect(self.server.database) as db:
-                    entry = order(db, int(document_match[1]))
-                emission = now().strftime("%d/%m/%Y")
-                if document_match[2]:
-                    url = link_orcamento(entry, emission)
+                    entry = (sales_quote if is_sale else order)(db, int(document_match[2]))
+                emission = (date.fromisoformat(entry["issued_on"]) if is_sale else now()).strftime("%d/%m/%Y")
+                if document_match[3]:
+                    url = link_orcamento(entry, emission, venda=is_sale)
                     if not url:
-                        raise Problem("Salve o orçamento e informe um telefone válido com DDD na OS.", 400)
+                        raise Problem("Salve o orçamento e informe um telefone válido com DDD.", 400)
                     return self.respond(303, b"", "text/plain", location=url)
-                html = render_document(entry, emission)
+                html = (render_sales_quote if is_sale else render_document)(entry, emission)
                 return self.respond(200, html.encode(), "text/html; charset=utf-8")
             report_match = re.fullmatch(r"/comissoes/([1-9][0-9]{0,14})(?:/([1-9][0-9]{0,14}))?/(pdf|relatorio)", path.path)
             if self.command == "GET" and report_match:
@@ -802,7 +1232,11 @@ class Handler(BaseHTTPRequestHandler):
                                     cookie=f"{COOKIE}=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict")
             print_match = re.fullmatch(r"/api/orders/([1-9][0-9]{0,14})/print", path.path)
             draft_match = re.fullmatch(r"/api/orders/([1-9][0-9]{0,14})/draft", path.path)
-            if self.command == "POST" and print_match:
+            issue = re.fullmatch(r"/api/(orders|sales)/([1-9][0-9]{0,14})/fiscal/(emitir|consultar)", path.path)
+            if self.command == "POST" and issue:
+                result = issue_note(self.server.database, issue[1], int(issue[2]), issue[3], data)
+                status = 200
+            elif self.command == "POST" and print_match:
                 result = print_order(self.server.database, int(print_match[1]), data)
                 status = 200
             elif self.command == "POST" and draft_match:
@@ -821,7 +1255,7 @@ class Handler(BaseHTTPRequestHandler):
                 status = 201 if self.command == "POST" else 200
                 if self.command == "GET" and path.path == "/api/config" and lan:
                     result["network"] = {"url": lan.url, "code": lan.password} if local else {"remote": True}
-        except (Problem, ErroImpressao, DraftError) as error:
+        except (Problem, ErroImpressao, DraftError, fiscal.FiscalError) as error:
             status, result = error.status, {"error": str(error)}
         except CatalogStorageError as error:
             status, result = 503, {"error": str(error)}
@@ -830,7 +1264,44 @@ class Handler(BaseHTTPRequestHandler):
             status, result = 503, {"error": "Banco temporariamente indisponível. Tente novamente."}
         self.respond(status, json.dumps(result, ensure_ascii=False).encode(), "application/json; charset=utf-8")
 
-    do_GET = do_POST = do_PUT = handle_request
+    def handle_fiscal(self, origin, identifier, document_id):
+        write = self.command in ("POST", "DELETE")
+        if write and self.headers.get("Origin") not in (None, f"http://{self.headers['Host']}"):
+            raise Problem("A origem da solicitação não é permitida.", 403)
+        identifier = int(identifier)
+        xml = None
+        if self.command == "POST" and document_id is None:
+            if self.headers.get_content_type() not in ("application/xml", "text/xml"):
+                raise Problem("Envie o arquivo da nota em XML.", 415)
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                length = 0
+            if not 1 <= length <= fiscal.MAX_XML_BYTES:
+                raise Problem("Selecione um arquivo XML de até 1 MB.", 413)
+            xml = self.rfile.read(length)
+            if len(xml) != length:
+                raise Problem("O envio do arquivo XML ficou incompleto.")
+        with connect(self.server.database, write=write) as db:
+            column = fiscal.origin_column(origin)
+            if self.command == "GET" and document_id is not None:
+                record = one(db, f"SELECT key, xml FROM fiscal_documents WHERE id = ? AND {column} = ?",
+                             (int(document_id), identifier), "XML não encontrado.")
+                return self.respond(200, record["xml"], "application/xml", record["key"] + ".xml")
+            if xml is not None:
+                result = fiscal.attach_document(db, origin, identifier, xml)
+            elif self.command == "DELETE" and document_id is not None:
+                if db.execute("SELECT 1 FROM fiscal_issues WHERE document_id=?", (int(document_id),)).fetchone():
+                    raise Problem("O XML autorizado faz parte do histórico de emissão da loja.", 409)
+                db.execute(f"DELETE FROM fiscal_documents WHERE id = ? AND {column} = ?", (int(document_id), identifier))
+                result = fiscal.documents(db, origin, identifier)
+            elif self.command == "GET":
+                result = fiscal.documents(db, origin, identifier)
+            else:
+                raise Problem("Página não encontrada.", 404)
+        return self.respond(201 if xml is not None else 200, json.dumps(result).encode(), "application/json")
+
+    do_GET = do_POST = do_PUT = do_DELETE = handle_request
 
 
 def main():
@@ -859,6 +1330,10 @@ def main():
                 db.executescript(SCHEMA)
                 comissoes.migrate_entries(db)
                 migrate_sale_discounts(db)
+                faturamento.migrate_costs(db)
+                fiscal.migrate(db)
+            with connect(args.database, write=True) as db:
+                link_previous_customers(db)
             with connect(args.database, catalog=args.catalog_database) as db:
                 initialize_catalog(db)
             port = server.server_address[1]

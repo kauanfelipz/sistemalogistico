@@ -24,7 +24,15 @@ Na recepção, informe **Equipamento**, **Marca** e **Modelo** conforme disponí
 
 A geração usa a API do Gemini e precisa de internet. O servidor lê `GEMINI_API_KEY` do ambiente ou do arquivo `.env` do Messenger Bot. Para usar outro arquivo, passe `--gemini-env CAMINHO`. O modelo padrão é o Gemini 3.5 Flash-Lite. Para escolher outro, passe `--ai-model NOME` ou defina `GEMINI_MODEL` no ambiente. A chave fica no servidor e somente o equipamento, a marca, o modelo e os textos técnicos informados são enviados ao Gemini.
 
+## Cadastro de clientes
+
+Em **Clientes**, cadastre ou edite nome, telefone, CPF/CNPJ e endereço. Use a busca para abrir o cadastro e consultar as OS vinculadas. Na recepção, digite parte do nome e selecione um cliente na lista de sugestões. Para um primeiro atendimento, preencha o nome e salve a entrada para criar o cadastro. Cada OS guarda os dados de contato usados na emissão.
+
+Na primeira atualização, as OS anteriores alimentam o cadastro. A migração agrupa registros com o mesmo nome, telefone e documento quando há telefone ou documento informado. Entradas identificadas apenas pelo nome ficam separadas.
+
 ## Operação diária
+
+Em **Vendas → Orçamentos de venda**, crie propostas de produtos com numeração própria, preços cotados e condições de pagamento. Abra um orçamento salvo para editar, imprimir, salvar em PDF pelo navegador ou preparar o envio no WhatsApp. Em uma OS, use **Adicionar do catálogo** em **Peças, produtos e outros serviços**. Incluir produtos em um orçamento registra os valores cotados sem movimentar o estoque.
 
 1. Em **Recepção**, informe o nome, o equipamento e a data. O telefone é opcional. Use as observações para registrar danos físicos e acessórios faltantes.
 2. **Salvar entrada e gerar OS** cria a ordem numerada com situação **Recebida** e abre a prévia da etiqueta. A entrada já estará salva mesmo que a impressão seja cancelada ou falhe.
@@ -47,6 +55,24 @@ Em **Recebimentos**, preencha **Descrição** e **Valor a receber (R$)** para la
 **Exportar PDF** mostra os produtos vendidos, valores, taxas, comissões, pagamentos e o total a receber no período selecionado. Quando o Linux tem o `wkhtmltopdf` instalado, o arquivo PDF é baixado diretamente. Se o utilitário estiver indisponível, use **Imprimir / Salvar em PDF** na página do relatório.
 
 Para usar o histórico do programa antigo, selecione um CSV da pasta `Vendedores` no formulário **Importar histórico**. Confira o nome do vendedor antes de importar. O sistema traz as comissões e os pagamentos que constam no arquivo e reconhece os lançamentos de uma importação anterior. As vendas históricas aparecem no relatório de comissões e não movimentam o estoque atual.
+
+## Notas fiscais e Reforma Tributária de 2027
+
+- Em **Produtos e estoque → Dados fiscais do produto**, registre NCM, CFOP de referência, CST/CSOSN do ICMS, atividade do Simples Nacional (`cAtivSN`), CST do IBS/CBS e `cClassTrib` quando aplicável. As vendas novas guardam uma cópia dos códigos de cada produto. Confirme o CFOP e a tributação da operação no emissor.
+- Na OS, classifique os itens extras como **Peça ou produto** ou **Serviço**. Os itens do catálogo entram como produto e os avulsos antigos aparecem como **A classificar**. A tela **Dados fiscais do serviço principal** mostra os valores brutos por tipo e permite guardar os códigos usados na NFS-e.
+- Em **Vendas → Histórico → Detalhes → Notas fiscais da venda**, abra o emissor Sebrae. Depois de emitir, baixe o XML com protocolo no emissor e use **Vincular XML**. O histórico aceita NF-e (55) e NFC-e (65).
+- Em **Ordens de serviço → Notas fiscais da OS**, abra o Emissor Nacional para serviços prestados em Montes Claros/MG. Baixe o XML da NFS-e no portal e vincule-o à OS. Também é possível vincular a NF-e ou NFC-e referente às peças, conforme a operação.
+- Os XMLs ficam no banco local e aparecem com o ambiente de produção ou homologação. A importação confere a estrutura e impede o vínculo da mesma chave e ambiente a dois registros. Consulte a situação fiscal da nota no emissor. **Desvincular** elimina a cópia local; o cancelamento fiscal é feito no emissor.
+
+Os campos são referências para a emissão externa, sem cálculo de alíquotas pelo sistema da loja. Confirme com a contabilidade os códigos aplicáveis e se o IBS/CBS da empresa é recolhido no DAS ou no regime regular. Os leiautes usam grupos diferentes conforme essa opção. Consulte a [NT 2026.005 para NF-e/NFC-e](https://www.nfe.fazenda.gov.br/portal/exibirArquivo.aspx?conteudo=zSgnErINMF8%3D), a [NT 009 para NFS-e](https://www.gov.br/nfse/pt-br/noticias/publicada-a-nota-tecnica-009-da-nfs-e) e as [orientações de Montes Claros](https://financas.montesclaros.mg.gov.br/pagina/nota-fiscal-de-servicos-eletronica-nacional).
+
+## Faturamento da loja
+
+- Em **Equipamentos**, use **Lançar pagamento** na OS e informe o valor acordado. O orçamento preenche o valor inicial para conferência. Selecione **Pago** e informe a data e a forma de pagamento ao receber.
+- Em **Produtos e estoque**, informe o **Custo unitário (R$)**. Cada nova venda guarda o custo vigente, e **Produtos vendidos** mostra os valores após descontos, custos, comissões e margem. Vendas anteriores ao cadastro do custo ficam com o custo em aberto no relatório.
+- Em **Contas e salários**, use **Cadastrar funcionário** e depois **Nova despesa** para lançar contas ou salários por mês de referência. Para dar baixa, edite a despesa e informe a data de pagamento. As comissões a pagar abrem o extrato do vendedor.
+- Selecione **Custo fixo mensal** ao lançar uma conta ou um salário que se repete. O sistema usa o primeiro vencimento como referência e gera as parcelas até o mês atual ao abrir o faturamento. Você pode editar o valor e o vencimento das próximas parcelas ou encerrar a recorrência na lista **Custos fixos mensais**.
+- Use **Mês do faturamento** para consultar as vendas e os pagamentos do período. Os totais pendentes abrangem lançamentos de qualquer mês.
 
 ## Imprimir a ordem em A4
 

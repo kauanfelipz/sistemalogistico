@@ -14,11 +14,13 @@
       <span>Over System<small>Electronics</small></span>
     </a>
     <nav aria-label="Menu">
-      <a href="#recepcao"><span aria-hidden="true">↳</span>Recepção</a>
-      <a href="#ordens"><span aria-hidden="true">▤</span>Ordens de serviço</a>
-      <a href="#produtos"><span aria-hidden="true">▦</span>Produtos e estoque</a>
-      <a href="#vendas"><span aria-hidden="true">◇</span>Vendas</a>
-      <a href="#comissoes"><span aria-hidden="true">↗</span>Comissões</a>
+      <a href="#recepcao"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h5l2 3h4l2-3h5 M3 12l3-7h12l3 7v7H3z"/></svg>Recepção</a>
+      <a href="#clientes"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="8" r="4"/><path d="M3 21v-2a7 7 0 0 1 14 0v2 M17 5a4 4 0 0 1 0 7 M19 15a6 6 0 0 1 3 5"/></svg>Clientes</a>
+      <a href="#ordens"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5H5v16h14V5h-2 M9 3h6v4H9z M8 11h8 M8 15h6"/></svg>Ordens de serviço</a>
+      <a href="#produtos"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7l9-4 9 4-9 4z M3 7v10l9 4 9-4V7 M12 11v10"/></svg>Produtos e estoque</a>
+      <a href="#vendas"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h3l2 11h10l3-8H7 M10 19h.01 M17 19h.01"/></svg>Vendas</a>
+      <a href="#faturamento"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 20h18 M5 16v-5h3v5z M11 16V8h3v8z M17 16V4h3v12z"/></svg>Faturamento</a>
+      <a href="#comissoes"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 19h18 M4 15l5-5 4 3 7-8 M15 5h5v5"/></svg>Comissões</a>
     </nav>
     <div class="network-actions">
       <button class="secondary" id="show-network" type="button" hidden>Acesso na rede</button>
@@ -37,11 +39,21 @@
         </div>
         <a class="button secondary" href="#ordens">Ver fila de OS</a>
       </header>
+      <div class="reception-layout">
       <form id="reception-form" class="card">
         <h2>Nova entrada</h2>
+        <fieldset><legend>Cliente</legend>
         <div class="fields">
-          <label>Nome do cliente<input name="customer" maxlength="100" required></label>
+          <input type="hidden" name="customer_id">
+          <div class="customer-picker">
+            <label for="reception-customer">Nome do cliente</label>
+            <input id="reception-customer" name="customer" maxlength="100" required autocomplete="off"
+              role="combobox" aria-autocomplete="list" aria-controls="reception-customer-options" aria-expanded="false">
+            <ul id="reception-customer-options" class="customer-options" role="listbox" aria-label="Clientes cadastrados" hidden></ul>
+          </div>
           <label>Telefone <small>(opcional)</small><input name="phone" type="tel" maxlength="35"></label>
+        </div></fieldset>
+        <fieldset><legend>Equipamento recebido</legend><div class="fields">
           <label>Equipamento<input name="equipment" placeholder="Ex.: inversor de tensão" maxlength="150" required></label>
           <label>Data de entrada<input name="received_on" type="date" required></label>
           <label>Marca <small>(opcional)</small><input name="brand" maxlength="100" placeholder="Ex.: Usina"></label>
@@ -50,9 +62,15 @@
             <textarea name="condition_notes" rows="4" maxlength="2000" placeholder="Ex.: sem carregador, carcaça trincada"></textarea>
           </label>
         </div>
+        </fieldset>
         <div class="actions"><button type="submit">Salvar entrada e gerar OS</button></div>
         <p class="notice error" role="alert" hidden></p>
       </form>
+      <aside class="queue-summary card" aria-labelledby="queue-summary-title">
+        <h2 id="queue-summary-title">Fila da oficina</h2>
+        <div id="reception-stages" aria-live="polite"></div>
+      </aside>
+      </div>
       <div id="reception-result" class="card result" hidden>
         <h2 id="reception-result-title" role="status"></h2>
         <div class="actions">
@@ -60,6 +78,30 @@
           <a id="new-order" class="button secondary" href="#ordens">Abrir OS</a>
         </div>
       </div>
+    </section>
+
+    <section id="clientes" class="screen" hidden>
+      <header class="page-heading"><h1>Clientes</h1><p>Consulte os contatos e as ordens de serviço de cada cliente.</p></header>
+      <div class="split">
+        <form id="customer-form" class="card">
+          <h2 id="customer-title">Novo cliente</h2>
+          <div class="fields">
+            <label class="wide">Nome ou razão social<input name="name" maxlength="100" required></label>
+            <label>Telefone / WhatsApp<input name="phone" type="tel" maxlength="35"></label>
+            <label>CPF/CNPJ<input name="customer_doc" maxlength="30"></label>
+            <label class="wide">Endereço<input name="address" maxlength="250"></label>
+          </div>
+          <div class="actions"><button type="submit">Salvar cliente</button><a class="button secondary" id="new-customer" href="#clientes" hidden>Novo cadastro</a></div>
+          <p class="notice" role="status" hidden></p>
+        </form>
+        <div class="card"><h2>Clientes cadastrados</h2>
+          <label>Buscar cliente<input id="customer-search" type="search" placeholder="Nome, telefone ou CPF/CNPJ"></label>
+          <div id="customers-table" class="table-wrap"></div>
+        </div>
+      </div>
+      <div id="customer-history" class="card" hidden><div class="card-heading"><h2>Histórico de OS</h2>
+        <button type="button" id="receive-customer">Registrar entrada para este cliente</button></div>
+        <div id="customer-orders" class="table-wrap"></div></div>
     </section>
 
     <section id="ordens" class="screen" hidden>
@@ -133,8 +175,11 @@
             </div>
             <div class="order-quote-items">
               <div class="card-heading">
-                <h4>Peças e outros serviços</h4>
-                <button id="add-order-item" type="button" class="secondary">Adicionar item</button>
+                <h4>Peças, produtos e outros serviços</h4>
+                <div class="actions quote-item-actions">
+                  <button id="add-order-product" type="button" class="secondary">Adicionar do catálogo</button>
+                  <button id="add-order-item" type="button" class="secondary">Adicionar item avulso</button>
+                </div>
               </div>
               <p id="order-items-empty" class="empty">Adicione apenas o que será cobrado à parte.</p>
               <div id="order-items"></div>
@@ -191,9 +236,45 @@
               <label class="wide">Observações finais <small>(opcional)</small><textarea name="notes" rows="3" maxlength="2500"></textarea></label>
             </div>
           </section>
+          <details class="fiscal-panel">
+            <summary>Dados fiscais do serviço principal</summary>
+            <p id="order-fiscal-amounts" class="billing-help" aria-live="polite"></p>
+            <div class="fields fiscal-codes">
+              <label>Código de tributação nacional<input name="national_service" inputmode="numeric" maxlength="6"></label>
+              <label>Código de tributação municipal<input name="municipal_service" inputmode="numeric" maxlength="3"></label>
+              <label>NBS<input name="nbs" inputmode="numeric" maxlength="9"></label>
+              <label>Indicador da operação IBS/CBS (cIndOp)<input name="operation" inputmode="numeric" maxlength="6"></label>
+              <label>Atividade do Simples Nacional (cAtvSN)<input name="sn_activity" inputmode="numeric" maxlength="2"></label>
+              <label>CST do IBS/CBS<input name="ibs_cbs_cst" inputmode="numeric" maxlength="3"></label>
+              <label>Classificação tributária IBS/CBS (cClassTrib)<input name="ibs_cbs_class" inputmode="numeric" maxlength="6"></label>
+            </div>
+          </details>
           <div class="actions"><button type="submit">Salvar OS</button></div>
           <p class="notice" role="status" hidden></p>
         </form>
+        <details class="fiscal-panel">
+          <summary>Notas fiscais da OS</summary>
+          <form class="fiscal-issue" id="order-issue">
+            <div class="fields">
+              <label>Competência do serviço<input name="competence" type="date" required></label>
+              <label>Valor final dos serviços (R$)<input name="service_amount" inputmode="decimal" required></label>
+            </div>
+            <p class="issue-status" role="status"></p>
+            <div class="actions">
+              <button type="submit">Emitir NFS-e</button>
+              <button type="button" class="secondary" data-consult>Consultar envio</button>
+            </div>
+            <p class="notice" role="status" hidden></p>
+          </form>
+          <form id="order-fiscal-form" class="fiscal-documents">
+            <div class="fiscal-list" aria-live="polite"></div>
+            <div class="actions">
+              <label>XML emitido<input type="file" name="xml" accept=".xml,text/xml,application/xml" required></label>
+              <button type="submit">Vincular XML</button>
+            </div>
+            <p class="notice" role="status" hidden></p>
+          </form>
+        </details>
       </div>
     </section>
 
@@ -212,9 +293,21 @@
               <select name="condition"><option value="novo">Novo</option><option value="usado">Usado</option></select>
             </label>
             <label>Preço (R$)<input name="price" inputmode="decimal" placeholder="0,00" required></label>
+            <label>Custo unitário (R$) <small>(opcional)</small><input name="cost" inputmode="decimal" maxlength="10" placeholder="0,00"></label>
             <label>Estoque atual<input name="stock" type="number" min="0" max="999999999" value="0" required></label>
             <label class="wide">Descrição<textarea name="description" rows="3" maxlength="5000" required></textarea></label>
           </div>
+          <details class="fiscal-panel">
+            <summary>Dados fiscais do produto</summary>
+            <div class="fields fiscal-codes">
+              <label>NCM<input name="ncm" inputmode="numeric" maxlength="8"></label>
+              <label>CFOP de referência<input name="cfop" inputmode="numeric" maxlength="4"></label>
+              <label>CST/CSOSN do ICMS<input name="icms_code" inputmode="numeric" maxlength="3"></label>
+              <label>Atividade do Simples Nacional (cAtivSN)<input name="sn_activity" inputmode="numeric" maxlength="2"></label>
+              <label>CST do IBS/CBS<input name="ibs_cbs_cst" inputmode="numeric" maxlength="3"></label>
+              <label>Classificação tributária IBS/CBS (cClassTrib)<input name="ibs_cbs_class" inputmode="numeric" maxlength="6"></label>
+            </div>
+          </details>
           <div class="actions">
             <button type="submit">Salvar produto</button>
             <button id="cancel-product" class="secondary" type="button" hidden>Cancelar edição</button>
@@ -222,7 +315,11 @@
           <p class="notice" role="status" hidden></p>
         </form>
         <div class="card">
-          <h2>Catálogo</h2>
+          <div class="card-heading"><h2>Catálogo</h2><span id="catalog-count" class="result-count" role="status"></span></div>
+          <div class="catalog-filters">
+            <label>Buscar produto<input id="catalog-search" type="search" placeholder="Nome ou código"></label>
+            <label>Estoque<select id="catalog-stock"><option value="">Todos</option><option value="available">Disponível</option><option value="empty">Sem estoque</option></select></label>
+          </div>
           <div id="products-table" class="table-wrap"></div>
         </div>
       </div>
@@ -233,7 +330,11 @@
         <h1>Vendas</h1>
         <p>Registre a venda de balcão e dê baixa nos produtos do estoque.</p>
       </header>
-      <div class="split sale-layout">
+      <div class="billing-views sales-views" aria-label="Seções de vendas">
+        <a class="button secondary" href="#vendas" data-sales-view="sales">Balcão</a>
+        <a class="button secondary" href="#vendas/orcamentos" data-sales-view="quotes">Orçamentos de venda</a>
+      </div>
+      <div class="split sale-layout" id="sales-counter">
         <div class="card">
           <h2>Nova venda</h2>
           <form id="sale-item-form" class="filters">
@@ -265,6 +366,144 @@
         <div class="card">
           <h2>Histórico de vendas</h2>
           <div id="sales-table" class="table-wrap"></div>
+        </div>
+      </div>
+      <div id="sales-quotes" hidden>
+        <div id="sales-quotes-list" class="card">
+          <header class="card-heading">
+            <h2>Orçamentos de produtos</h2>
+            <a class="button" href="#vendas/orcamentos/novo">Novo orçamento</a>
+          </header>
+          <div id="sales-quotes-table" class="table-wrap"></div>
+        </div>
+        <form id="sales-quote-form" class="card" hidden>
+          <a class="back-link" href="#vendas/orcamentos">Voltar aos orçamentos</a>
+          <header class="card-heading">
+            <h2 id="sales-quote-title">Novo orçamento</h2>
+            <div class="actions quote-item-actions">
+              <a class="button secondary" id="sales-quote-document" target="_blank" rel="noopener" hidden>Imprimir / Salvar PDF</a>
+              <a class="button secondary" id="sales-quote-whatsapp" target="_blank" rel="noopener noreferrer" hidden>Enviar pelo WhatsApp</a>
+            </div>
+          </header>
+          <div class="fields">
+            <label class="wide">Preencher pelo cadastro
+              <select id="sales-quote-customer"><option value="">Preencher manualmente</option></select>
+            </label>
+            <label>Nome do cliente<input name="customer" maxlength="100" required></label>
+            <label>Telefone / WhatsApp <small>(opcional)</small><input name="phone" type="tel" maxlength="35"></label>
+            <label>CPF/CNPJ <small>(opcional)</small><input name="customer_doc" maxlength="30"></label>
+          </div>
+          <section class="order-quote-items">
+            <div class="card-heading"><h3>Produtos</h3><button id="add-sales-quote-product" type="button" class="secondary">Adicionar do catálogo</button></div>
+            <p id="sales-quote-items-empty" class="empty">Adicione os produtos que serão cotados.</p>
+            <div id="sales-quote-items"></div>
+          </section>
+          <div class="quote-bottom">
+            <div class="quote-payment">
+              <h3>Condições de pagamento</h3>
+              <div class="fields">
+                <label>Cartão sem juros<select name="card_installments"><option value="">Selecione</option></select>
+                  <small id="sales-quote-card-preview" class="quote-payment-preview"></small>
+                </label>
+                <label>Valor com desconto no Pix (R$)<input name="pix_price" inputmode="decimal" maxlength="11" placeholder="0,00">
+                  <small id="sales-quote-pix-preview" class="quote-payment-preview"></small>
+                </label>
+                <label>Validade do orçamento (dias úteis)<input name="quote_days" type="number" min="1" max="365"></label>
+                <label class="wide">Outras condições<textarea name="payment_terms" rows="2" maxlength="2500"></textarea></label>
+              </div>
+            </div>
+            <div class="order-totals">
+              <dl><div class="quote-total"><dt>Valor cheio</dt><dd id="sales-quote-total" aria-live="polite"></dd></div></dl>
+            </div>
+          </div>
+          <div class="actions"><button type="submit">Salvar orçamento</button></div>
+          <p class="notice" role="status" hidden></p>
+        </form>
+      </div>
+    </section>
+
+    <section id="faturamento" class="screen" hidden>
+      <header class="page-heading page-heading-actions billing-header">
+        <div>
+          <h1>Faturamento da loja</h1>
+          <p>Acompanhe recebimentos, custos de venda e valores a pagar.</p>
+        </div>
+        <label>Mês do faturamento<input id="billing-month" type="month" required></label>
+      </header>
+      <div id="billing-views" class="billing-views" role="group" aria-label="Seções do faturamento">
+        <button class="secondary" type="button" data-panel="billing-overview" aria-pressed="true">Resumo</button>
+        <button class="secondary" type="button" data-panel="billing-orders" aria-pressed="false">Equipamentos</button>
+        <button class="secondary" type="button" data-panel="billing-products" aria-pressed="false">Produtos vendidos</button>
+        <button class="secondary" type="button" data-panel="billing-payables" aria-pressed="false">Contas e salários</button>
+      </div>
+      <p class="notice" role="status" hidden></p>
+      <div id="billing-content" hidden>
+        <div id="billing-overview" class="billing-panel">
+          <div id="billing-summary" class="billing-summary" aria-label="Recebimentos e despesas"></div>
+          <p class="billing-help">Os valores a receber e a pagar incluem pendências de qualquer mês.</p>
+          <div class="card">
+            <h2>Movimentação do mês</h2>
+            <dl id="billing-cash" class="billing-cash"></dl>
+          </div>
+        </div>
+        <div id="billing-orders" class="billing-panel card" hidden>
+          <h2>Pagamentos de equipamentos</h2>
+          <div class="billing-filters">
+            <label>Buscar OS<input id="billing-order-search" type="search" placeholder="Número, cliente ou equipamento"></label>
+            <label>Situação<select id="billing-order-status">
+              <option value="">Todas</option><option value="pending">Pagamento pendente</option>
+              <option value="overdue">Vencido</option><option value="paid">Pago no mês</option><option value="new">A lançar</option>
+            </select></label>
+          </div>
+          <p class="billing-help">A situação do pagamento é registrada no lançamento financeiro de cada OS.</p>
+          <div id="billing-order-table" class="table-wrap"></div>
+        </div>
+        <div id="billing-products" class="billing-panel card" hidden>
+          <div class="card-heading">
+            <h2>Produtos vendidos no mês</h2>
+            <a class="button secondary" href="#produtos">Editar custos no catálogo</a>
+          </div>
+          <p class="billing-help">A margem considera o valor de venda após descontos, o custo registrado na venda e a comissão. Quando falta custo, a margem exibida cobre somente as unidades com custo informado.</p>
+          <div id="billing-product-table" class="table-wrap"></div>
+        </div>
+        <div id="billing-payables" class="billing-panel" hidden>
+          <div class="card">
+            <div class="card-heading">
+              <h2>Contas e salários</h2>
+              <button id="billing-new-payable" type="button">Nova despesa</button>
+            </div>
+            <div class="billing-filters billing-expense-filters">
+              <label>Categoria<select id="billing-payable-category">
+                <option value="">Todas</option><option value="bill">Conta</option><option value="salary">Salário</option>
+              </select></label>
+              <label>Situação<select id="billing-payable-status">
+                <option value="">Todas</option><option value="pending">Pagamento pendente</option><option value="overdue">Vencido</option><option value="paid">Pago no mês</option>
+              </select></label>
+              <label>Modalidade<select id="billing-payable-modality">
+                <option value="">Todas</option><option value="fixed">Custo fixo mensal</option><option value="one_off">Avulsa</option>
+              </select></label>
+            </div>
+            <div id="billing-payable-table" class="table-wrap"></div>
+          </div>
+          <div class="card">
+            <h2>Custos fixos mensais</h2>
+            <p class="billing-help">As despesas recorrentes são lançadas até o mês atual ao abrir o faturamento.</p>
+            <div id="billing-fixed-table" class="table-wrap"></div>
+          </div>
+          <div class="card">
+            <div class="card-heading">
+              <h2>Funcionários</h2>
+              <button id="billing-new-employee" class="secondary" type="button">Cadastrar funcionário</button>
+            </div>
+            <p id="billing-employees" class="billing-help"></p>
+          </div>
+          <div class="card">
+            <div class="card-heading">
+              <h2>Comissões a pagar</h2>
+              <a class="button secondary" href="#comissoes">Gerenciar comissões</a>
+            </div>
+            <div id="billing-commission-table" class="table-wrap"></div>
+          </div>
         </div>
       </div>
     </section>
@@ -334,6 +573,16 @@
     </section>
   </main>
 
+  <dialog id="quote-product-dialog" aria-labelledby="quote-product-title">
+    <header class="card-heading">
+      <h2 id="quote-product-title">Produtos do catálogo</h2>
+      <form method="dialog"><button class="secondary">Fechar</button></form>
+    </header>
+    <label>Buscar produto<input id="quote-product-search" type="search" placeholder="Nome ou código" autofocus></label>
+    <p class="notice" role="status" hidden></p>
+    <div id="quote-product-table" class="table-wrap"></div>
+  </dialog>
+
   <dialog id="network-dialog" aria-labelledby="network-title">
     <header class="card-heading">
       <h2 id="network-title">Acesso na rede</h2>
@@ -363,6 +612,33 @@
     <div class="card-heading"><h2 id="sale-title">Detalhes da venda</h2><form method="dialog"><button class="secondary">Fechar</button></form></div>
     <p id="sale-info"></p>
     <div id="sale-lines" class="table-wrap"></div>
+    <details class="fiscal-panel">
+      <summary>Notas fiscais da venda</summary>
+      <form class="fiscal-issue" id="sale-issue">
+        <label>CPF na nota (opcional)<input name="cpf" maxlength="14"></label>
+        <div class="fields" data-electronic>
+          <label>Integração do pagamento<select name="integration"><option value="">Selecione</option><option value="1">Integrado ao sistema</option><option value="2">Terminal ou aplicativo separado</option></select></label>
+          <label>CNPJ da credenciadora<input name="acquirer" maxlength="14"></label>
+          <label>Código da bandeira<input name="brand" maxlength="2"></label>
+          <label>Autorização da transação<input name="authorization" maxlength="128"></label>
+        </div>
+        <label data-other>Descrição do pagamento<input name="payment_description" maxlength="60"></label>
+        <p class="issue-status" role="status"></p>
+        <div class="actions">
+          <button type="submit">Emitir NFC-e</button>
+          <button type="button" class="secondary" data-consult>Consultar envio</button>
+        </div>
+        <p class="notice" role="status" hidden></p>
+      </form>
+      <form id="sale-fiscal-form" class="fiscal-documents">
+        <div class="fiscal-list" aria-live="polite"></div>
+        <div class="actions">
+          <label>XML emitido<input type="file" name="xml" accept=".xml,text/xml,application/xml" required></label>
+          <button type="submit">Vincular XML</button>
+        </div>
+        <p class="notice" role="status" hidden></p>
+      </form>
+    </details>
   </dialog>
 
   <dialog id="commission-settle-dialog" aria-labelledby="commission-settle-title">
@@ -386,6 +662,67 @@
       <p id="commission-void-summary"></p>
       <label>Motivo do estorno<input name="reason" maxlength="200" required></label>
       <div class="actions"><button type="submit">Confirmar estorno</button></div>
+      <p class="notice" role="status" hidden></p>
+    </form>
+  </dialog>
+
+  <dialog id="billing-order-dialog" aria-labelledby="billing-order-title">
+    <div class="card-heading"><h2 id="billing-order-title">Pagamento da OS</h2><form method="dialog"><button class="secondary">Fechar</button></form></div>
+    <form id="billing-order-form">
+      <p id="billing-order-info"></p>
+      <div class="fields">
+        <label>Valor acordado (R$)<input name="amount" inputmode="decimal" maxlength="16" required></label>
+        <label>Vencimento <small>(opcional)</small><input name="due_on" type="date"></label>
+        <label>Situação<select name="status"><option value="pending">Pagamento pendente</option><option value="paid">Pago</option></select></label>
+        <label data-paid hidden>Data do pagamento<input name="paid_on" type="date"></label>
+        <label data-paid hidden>Forma de pagamento<select name="payment"><option value="">Selecione</option></select></label>
+      </div>
+      <div class="actions"><button type="submit">Salvar pagamento da OS</button></div>
+      <p class="notice" role="status" hidden></p>
+    </form>
+  </dialog>
+
+  <dialog id="billing-payable-dialog" aria-labelledby="billing-payable-title">
+    <div class="card-heading"><h2 id="billing-payable-title">Nova despesa</h2><form method="dialog"><button class="secondary">Fechar</button></form></div>
+    <form id="billing-payable-form">
+      <div class="fields">
+        <label>Categoria<select name="category"><option value="bill">Conta</option><option value="salary">Salário</option></select></label>
+        <label>Modalidade<select name="modality"><option value="one_off">Avulsa</option><option value="fixed">Custo fixo mensal</option></select></label>
+        <label>Valor (R$)<input name="amount" inputmode="decimal" maxlength="16" required></label>
+        <label data-salary hidden>Funcionário<select name="employee_id"></select></label>
+        <label data-salary hidden>Mês de referência<input name="competence" type="month"></label>
+        <label class="wide"><span id="billing-description-label">Descrição</span><input name="description" maxlength="150" required></label>
+        <label><span id="billing-due-label">Vencimento</span><input name="due_on" type="date" required></label>
+        <label>Situação<select name="status"><option value="pending">Pagamento pendente</option><option value="paid">Pago</option></select></label>
+        <label data-paid hidden>Data do pagamento<input name="paid_on" type="date"></label>
+      </div>
+      <p id="billing-fixed-help" class="billing-help" hidden>Nos meses mais curtos, o vencimento passa para o último dia do mês.</p>
+      <div class="actions"><button type="submit">Salvar despesa</button></div>
+      <p class="notice" role="status" hidden></p>
+    </form>
+  </dialog>
+
+  <dialog id="billing-fixed-dialog" aria-labelledby="billing-fixed-title">
+    <div class="card-heading"><h2 id="billing-fixed-title">Editar custo fixo mensal</h2><form method="dialog"><button class="secondary">Fechar</button></form></div>
+    <form id="billing-fixed-form">
+      <p id="billing-fixed-info"></p>
+      <div class="fields">
+        <label class="wide"><span id="billing-fixed-description-label">Descrição</span><input name="description" maxlength="150"></label>
+        <label>Valor mensal (R$)<input name="amount" inputmode="decimal" maxlength="16" required></label>
+        <label>Dia do vencimento<input name="due_day" type="number" min="1" max="31" required></label>
+        <label class="wide">Recorrência<select name="status"><option value="active">Manter ativa</option><option value="ended">Encerrar novos lançamentos</option></select></label>
+      </div>
+      <p class="billing-help">As alterações valem para as próximas despesas. Os lançamentos já gerados podem ser editados individualmente.</p>
+      <div class="actions"><button type="submit">Salvar custo fixo</button></div>
+      <p class="notice" role="status" hidden></p>
+    </form>
+  </dialog>
+
+  <dialog id="billing-employee-dialog" aria-labelledby="billing-employee-title">
+    <div class="card-heading"><h2 id="billing-employee-title">Cadastrar funcionário</h2><form method="dialog"><button class="secondary">Fechar</button></form></div>
+    <form id="billing-employee-form">
+      <label>Nome do funcionário<input name="name" maxlength="100" required></label>
+      <div class="actions"><button type="submit">Salvar funcionário</button></div>
       <p class="notice" role="status" hidden></p>
     </form>
   </dialog>

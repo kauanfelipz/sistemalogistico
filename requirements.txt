@@ -1,1 +1,2 @@
 Pillow>=10
+PyNFSeNacionalGT==1.12.0

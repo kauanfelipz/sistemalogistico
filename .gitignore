@@ -2,3 +2,6 @@
 *.acesso-rede
 __pycache__/
 *.pyc
+/.venv/
+*.pfx
+*.p12

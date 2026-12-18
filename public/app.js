@@ -3,6 +3,8 @@
 const $ = (selector, parent = document) => parent.querySelector(selector);
 const receptionForm = $("#reception-form");
 const workForm = $("#work-form");
+const salesQuoteForm = $("#sales-quote-form");
+const quoteProductDialog = $("#quote-product-dialog");
 const orderStageForm = $("#order-stage-form");
 const searchForm = $("#order-search");
 const productForm = $("#product-form");
@@ -42,6 +44,12 @@ let activeSeller;
 let activeCommissionEntry;
 let closingCommission;
 let orderDraft;
+let salesQuote;
+let salesQuoteKey;
+let salesQuoteDirty = false;
+let salesQuoteEdits = 0;
+let quoteProducts = [];
+let pickQuoteProduct;
 let receptionKey = requestKey();
 let saleKey = requestKey();
 let commissionPaymentKey = requestKey();
@@ -94,7 +102,10 @@ function values(form) {
 
 async function api(path, method = "GET", body) {
   const options = { method };
-  if (body) {
+  if (body instanceof File) {
+    options.headers = { "Content-Type": "application/xml" };
+    options.body = body;
+  } else if (body) {
     options.headers = { "Content-Type": "application/json" };
     options.body = JSON.stringify(body);
   }
@@ -106,6 +117,142 @@ async function api(path, method = "GET", body) {
     throw error;
   }
   return result;
+}
+
+function readFiscalCodes(form, data) {
+  const codes = {};
+  for (const field of form.querySelectorAll(".fiscal-codes input")) {
+    codes[field.name] = data[field.name];
+    delete data[field.name];
+  }
+  return codes;
+}
+
+function fillFiscalCodes(form, codes) {
+  for (const field of form.querySelectorAll(".fiscal-codes input")) {
+    field.value = codes?.[field.name] ?? "";
+  }
+  $(".fiscal-panel", form).open = false;
+}
+
+function renderFiscalDocuments(form, documents) {
+  const path = form.dataset.path;
+  const labels = { "55": "NF-e", "65": "NFC-e", NFSe: "NFS-e" };
+  renderTable($(".fiscal-list", form), ["Documento", "Ambiente", "XML"], documents.map((entry) => {
+    const endpoint = path + "/" + entry.id;
+    const actions = node("div", undefined, "fiscal-file-actions");
+    const download = node("a", "Baixar XML", "button secondary");
+    download.href = "/api" + endpoint;
+    const remove = button("Desvincular", async () => {
+      const submit = $("button[type=submit]", form);
+      if (submit.disabled) return;
+      if (!confirm("Remover a cópia do XML deste registro? A nota seguirá disponível no emissor.")) return;
+      remove.disabled = true;
+      submit.disabled = true;
+      try {
+        const updated = await api(endpoint, "DELETE");
+        if (form.dataset.path === path) {
+          renderFiscalDocuments(form, updated);
+          notice(form, "XML desvinculado.");
+        }
+      } catch (error) {
+        if (form.dataset.path === path) notice(form, error.message, true);
+      } finally {
+        remove.disabled = false;
+        submit.disabled = false;
+      }
+    });
+    actions.append(download);
+    if (!entry.issued) actions.append(remove);
+    return [labels[entry.model] + " nº " + entry.number, entry.environment === "1" ? "Produção" : "Homologação", actions];
+  }), "Nenhum XML vinculado.");
+}
+
+function openFiscalDocuments(form, path, documents) {
+  const available = Array.isArray(documents);
+  form.reset();
+  form.dataset.path = path;
+  form.closest("details").open = false;
+  $(".actions", form).hidden = !available;
+  if (available) {
+    notice(form);
+    renderFiscalDocuments(form, documents);
+  } else {
+    $(".fiscal-list", form).replaceChildren();
+    notice(form, "Reinicie o servidor da loja com a versão atual para consultar e vincular XMLs.");
+  }
+}
+
+function displayEmission(form, info) {
+  const environment = info?.environment === "1" ? "Produção" : "Homologação";
+  const state = info?.state || "configurar";
+  form.dataset.state = state;
+  form.dataset.environment = info?.environment || "";
+  $(".issue-status", form).textContent = [info?.environment ? environment : "", info?.message ||
+    (state === "configurar" ? "Reinicie o servidor com a versão de emissão fiscal." : "")].filter(Boolean).join(" · ");
+  $("button[type=submit]", form).disabled = !["nova", "rejeitada", "ausente"].includes(state);
+  $("[data-consult]", form).hidden = !["pendente", "ausente"].includes(state);
+}
+
+function openEmission(form, record, path) {
+  form.reset();
+  form.dataset.path = path;
+  form.dataset.revision = record.revision || "";
+  notice(form);
+  if (form.id === "order-issue") {
+    const doc = record.document || {};
+    const gross = (doc.service_price_cents || 0) + (doc.items || []).filter(x => x.fiscal_kind === "service")
+      .reduce((v, x) => v + Math.floor((x.quantity_milli * x.price_cents + 500) / 1000), 0);
+    form.elements.competence.value = today();
+    form.elements.service_amount.value = doc.discount_cents || doc.pix_price_cents != null ? "" : decimalText(gross, 2);
+  } else {
+    $("[data-electronic]", form).hidden = !["Pix", "Cartão de débito", "Cartão de crédito"].includes(record.payment);
+    form.elements.integration.required = !$("[data-electronic]", form).hidden;
+    $("[data-other]", form).hidden = record.payment !== "Outro";
+  }
+  displayEmission(form, record.emission);
+}
+
+async function transmitFiscal(form, action) {
+  const path = form.dataset.path;
+  if (form.dataset.busy === "yes") return;
+  const input = values(form);
+  input.environment = form.dataset.environment;
+  if (action === "emitir") {
+    if (form.id === "order-issue") {
+      if (orderEditVersion !== savedOrderEditVersion) {
+        notice(form, "Salve a OS antes de emitir.", true);
+        return;
+      }
+      input.revision = Number(form.dataset.revision);
+      input.amount_cents = decimalUnits(input.service_amount, 2, 999999999);
+    }
+    const label = form.id === "order-issue" ? "NFS-e da OS" : "NFC-e da venda";
+    const value = form.id === "order-issue" ? " por " + price(input.amount_cents) : "";
+    if (!confirm("Transmitir a " + label + " " + path.split("/")[2] + value + " em " +
+        (input.environment === "1" ? "PRODUÇÃO, com validade fiscal" : "homologação") + "?")) return;
+  }
+  form.dataset.busy = "yes";
+  const submit = $("button[type=submit]", form);
+  submit.disabled = true;
+  $("[data-consult]", form).disabled = true;
+  notice(form, "Aguardando retorno da autoridade fiscal…");
+  try {
+    const result = await api(path + "/" + action, "POST", input);
+    if (form.dataset.path !== path) return;
+    displayEmission(form, { ...result, environment: input.environment });
+    const documents = form.nextElementSibling;
+    renderFiscalDocuments(documents, result.documents);
+    notice(form);
+  } catch (error) {
+    if (form.dataset.path === path) {
+      notice(form, error.message, true);
+      submit.disabled = !["nova", "ausente", "rejeitada"].includes(form.dataset.state);
+    }
+  } finally {
+    form.dataset.busy = "";
+    $("[data-consult]", form).disabled = false;
+  }
 }
 
 function notice(parent, message = "", error = false) {
@@ -202,6 +349,30 @@ function initOrderOverview() {
   syncOrderFilters();
 }
 
+let receptionQueueRequest = 0;
+async function refreshReceptionQueue() {
+  const version = ++receptionQueueRequest;
+  const panel = $("#reception-stages");
+  try {
+    const result = await api("/order-stages");
+    if (version !== receptionQueueRequest) return;
+    const counts = new Map(result.map(({stage, count}) => [stage, count]));
+    panel.replaceChildren(...queueStages.map(([stage, label]) => {
+      const row = link("", "#ordens");
+      row.className = "queue-shortcut";
+      row.dataset.tone = stageTones.get(stage);
+      row.append(node("span", label), node("strong", counts.get(stage) ?? 0));
+      row.addEventListener("click", () => {
+        searchForm.elements.q.value = "";
+        searchForm.elements.stage.value = stage;
+      });
+      return row;
+    }));
+  } catch {
+    if (version === receptionQueueRequest) panel.replaceChildren(node("p", "Fila indisponível no momento.", "empty"));
+  }
+}
+
 async function renderOrders(version) {
   const query = new URLSearchParams(values(searchForm));
   const [orders, counts] = await Promise.all([api("/orders?" + query), api("/order-stages")]);
@@ -280,6 +451,9 @@ function renderOrder(order) {
   workForm.elements.quote_days.value = documentData.quote_days || "";
   workForm.elements.card_installments.value = documentData.card_installments || "";
   workForm.elements.pix_price.value = documentData.pix_price_cents == null ? "" : decimalText(documentData.pix_price_cents, 2);
+  fillFiscalCodes(workForm, documentData.fiscal_codes);
+  openEmission($("#order-issue"), order, "/orders/" + order.id + "/fiscal");
+  openFiscalDocuments($("#order-fiscal-form"), "/orders/" + order.id + "/fiscal", order.fiscal_documents);
   $("#order-items").replaceChildren();
   for (const item of documentData.items || []) addOrderItem(item);
   updateMaintenanceFields();
@@ -367,17 +541,30 @@ function decimalUnits(value, places, maximum, wholeDigits = 7) {
 }
 
 function addOrderItem(item) {
+  appendQuoteLine($("#order-items"), item, () => {
+    orderEditVersion++;
+    refreshOrderTotal();
+  }, $("#add-order-item"));
+}
+
+function appendQuoteLine(container, item, onRemove, fallbackFocus) {
   const row = node("div", undefined, "order-item");
   const name = node("textarea");
   name.maxLength = 350;
   name.rows = 2;
   name.value = item?.name || "";
   name.required = true;
+  name.readOnly = Boolean(item?.product_id);
   const quantity = node("input");
-  quantity.inputMode = "decimal";
+  quantity.inputMode = item?.product_id ? "numeric" : "decimal";
   quantity.maxLength = 8;
   quantity.required = true;
   quantity.value = item ? decimalText(item.quantity_milli, 3).replace(/0+$/, "").replace(/,$/, "") : "1";
+  if (item?.product_id) {
+    row.dataset.productId = item.product_id;
+    quantity.pattern = "[0-9]{1,4}";
+    quantity.title = "Informe de 1 a 9999 unidades";
+  }
   const unit = node("input");
   unit.inputMode = "decimal";
   unit.maxLength = 11;
@@ -394,34 +581,55 @@ function addOrderItem(item) {
   row.append(button("Remover", () => {
     const next = row.nextElementSibling || row.previousElementSibling;
     row.remove();
-    orderEditVersion++;
-    refreshOrderTotal();
-    (next ? $("textarea", next) : $("#add-order-item")).focus();
+    onRemove();
+    (next ? $("input", next) : fallbackFocus).focus();
   }));
-  $("#order-items").append(row);
+  if (container.id === "order-items") {
+    const type = node("select");
+    type.className = "order-item-kind";
+    type.add(new Option("A classificar", ""));
+    type.add(new Option("Peça ou produto", "part"));
+    type.add(new Option("Serviço", "service"));
+    type.value = item?.product_id ? "part" : item?.fiscal_kind || "";
+    type.disabled = Boolean(item?.product_id);
+    const label = node("label", "Tipo do item", "order-item-kind-field");
+    label.append(type);
+    row.append(label);
+  }
+  container.append(row);
   if (!item) name.focus();
 }
 
-function orderItems() {
-  return [...$("#order-items").children].map((row) => {
+function quoteLines(container) {
+  return [...container.children].map((row) => {
     const [quantity, unit] = row.querySelectorAll("input");
     const quantity_milli = decimalUnits(quantity.value, 3, 9999999);
     const price_cents = decimalUnits(unit.value, 2, 999999999);
-    return { name: $("textarea", row).value.trim(), quantity_milli, price_cents };
+    const item = { name: $("textarea", row).value.trim(), quantity_milli, price_cents };
+    if (row.dataset.productId) item.product_id = Number(row.dataset.productId);
+    const type = $(".order-item-kind", row);
+    if (type?.value) item.fiscal_kind = type.value;
+    return item;
   });
 }
 
-function refreshOrderTotal() {
-  const items = orderItems();
+function quoteLineTotals(container, items) {
   const amounts = items.map((item) => {
     if (!(item.quantity_milli > 0) || item.price_cents === null) return null;
     const whole = Math.floor(item.quantity_milli / 1000) * item.price_cents;
     const fraction = Math.floor(((item.quantity_milli % 1000) * item.price_cents + 500) / 1000);
     return whole + fraction;
   });
-  $("#order-items").querySelectorAll(".order-item-subtotal").forEach((output, index) => {
+  container.querySelectorAll(".order-item-subtotal").forEach((output, index) => {
     output.textContent = amounts[index] === null ? "—" : price(amounts[index]);
   });
+  return amounts;
+}
+
+function refreshOrderTotal() {
+  const container = $("#order-items");
+  const items = quoteLines(container);
+  const amounts = quoteLineTotals(container, items);
   const discount = decimalUnits(workForm.elements.discount.value.trim() || "0", 2, 999999999);
   const servicePrice = decimalUnits(workForm.elements.service_price.value.trim() || "0", 2, 999999999);
   const subtotal = servicePrice !== null && amounts.every((amount) => amount !== null)
@@ -429,13 +637,20 @@ function refreshOrderTotal() {
   const total = subtotal !== null && discount !== null && discount <= subtotal ? subtotal - discount : null;
   $("#order-items-empty").hidden = Boolean(items.length);
   $("#add-order-item").disabled = items.length >= 60;
+  $("#add-order-product").disabled = items.length >= 60;
   $("#order-subtotal").textContent = subtotal === null ? "—" : price(subtotal);
   $("#order-total").textContent = total === null ? "—" : price(total);
-  renderPaymentPreview(total);
+  const fiscalAmounts = $("#order-fiscal-amounts");
+  const byType = { service: servicePrice || 0, part: 0, unclassified: 0 };
+  items.forEach((item, index) => { byType[item.fiscal_kind || "unclassified"] += amounts[index] || 0; });
+  const fiscalTotals = ["Serviços " + price(byType.service), "Peças e produtos " + price(byType.part)];
+  if (items.some((item) => !item.fiscal_kind)) fiscalTotals.push("A classificar " + price(byType.unclassified));
+  fiscalAmounts.textContent = subtotal === null ? "Confira os valores dos itens." : "Valores brutos · " + fiscalTotals.join(" · ");
+  renderPaymentPreview(workForm, "order", total);
 }
 
-function renderPaymentPreview(total) {
-  const installments = Number(workForm.elements.card_installments.value);
+function renderPaymentPreview(form, prefix, total) {
+  const installments = Number(form.elements.card_installments.value);
   let card = "";
   if (installments && total > 0) {
     const amount = Math.floor(total / installments);
@@ -443,11 +658,11 @@ function renderPaymentPreview(total) {
     card = (installments - remainder) + "x de " + price(amount);
     if (remainder) card += " + " + remainder + "x de " + price(amount + 1);
   }
-  $("#order-card-preview").textContent = card;
-  const input = workForm.elements.pix_price.value.trim();
+  $("#" + prefix + "-card-preview").textContent = card;
+  const input = form.elements.pix_price.value.trim();
   const pix = input ? decimalUnits(input, 2, 999999999) : null;
   const invalid = Boolean(input) && (pix === null || (total !== null && pix > total));
-  const preview = $("#order-pix-preview");
+  const preview = $("#" + prefix + "-pix-preview");
   preview.classList.toggle("error", invalid);
   if (invalid) {
     preview.textContent = pix === null ? "Informe um valor válido." : "O Pix deve ser menor ou igual ao valor cheio.";
@@ -462,15 +677,27 @@ function updateMaintenanceFields() {
   $("#order-plate").hidden = !vehicle;
 }
 
+function renderCatalog() {
+  const normalize = (value) => value.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  const query = normalize($("#catalog-search").value.trim());
+  const stock = $("#catalog-stock").value;
+  const filtered = products.filter((p) =>
+    normalize([p.name, p.sku, "#" + p.id].join(" ")).includes(query) &&
+    (!stock || (stock === "available" ? p.stock > 0 : p.stock === 0)));
+  $("#catalog-count").textContent = filtered.length === 1 ? "1 produto" : filtered.length + " produtos";
+  renderTable($("#products-table"), ["Código", "Produto", "Preço", "Custo", "Estoque", "Ação"],
+    filtered.map((product) => [
+      product.sku || "#" + product.id, product.name, price(product.price_cents),
+      product.cost_cents === null ? "—" : price(product.cost_cents), product.stock || node("span", "Sem estoque", "stock-empty"),
+      button("Editar", () => editProduct(product)),
+    ]), products.length ? "Nenhum produto corresponde aos filtros." : "Cadastre o primeiro produto da loja.");
+}
+
 async function loadProducts(version = routeVersion) {
   const result = await api("/products");
   if (version !== routeVersion) return;
   products = result;
-  renderTable($("#products-table"), ["Código", "Produto", "Preço", "Estoque", "Ação"],
-    products.map((product) => [
-      product.sku || "#" + product.id, product.name, price(product.price_cents), product.stock,
-      button("Editar", () => editProduct(product)),
-    ]), "Cadastre o primeiro produto da loja.");
+  renderCatalog();
   const select = itemForm.elements.product_id;
   const selected = select.value;
   select.replaceChildren(new Option("Selecione", ""));
@@ -489,6 +716,7 @@ async function loadProducts(version = routeVersion) {
 function editProduct(product) {
   activeProduct = product;
   productForm.reset();
+  fillFiscalCodes(productForm, product?.fiscal_codes);
   $("#product-title").textContent = product ? "Editar produto" : "Novo produto";
   $("#cancel-product").hidden = !product;
   if (product) {
@@ -496,6 +724,8 @@ function editProduct(product) {
       productForm.elements[key].value = product[key];
     }
     productForm.elements.price.value = (product.price_cents / 100).toFixed(2).replace(".", ",");
+    productForm.elements.cost.value = product.cost_cents === null ? "" :
+      (product.cost_cents / 100).toFixed(2).replace(".", ",");
     productForm.elements.name.focus();
   }
   notice(productForm);
@@ -617,11 +847,19 @@ async function showSale(id) {
       if (item.catalog_price_cents > item.price_cents) {
         unit.append(node("small", "Catálogo " + price(item.catalog_price_cents), "commission-note"));
       }
-      const row = [item.name + " · " + item.sku, item.quantity, unit,
+      const product = node("span", item.name + " · " + item.sku);
+      const codes = item.fiscal_codes ?? {};
+      const labels = { ncm: "NCM", cfop: "CFOP", icms_code: "CST/CSOSN", sn_activity: "cAtivSN",
+        ibs_cbs_cst: "CST IBS/CBS", ibs_cbs_class: "cClassTrib" };
+      const details = Object.entries(labels).filter(([key]) => codes[key]).map(([key, label]) => label + " " + codes[key]);
+      if (details.length) product.append(node("small", details.join(" · "), "commission-note"));
+      const row = [product, item.quantity, unit,
         price(item.price_cents * item.quantity - item.discount_cents)];
       if (sale.seller) row.push(item.voided_at ? "Estornada" : item.rate + "% · " + price(item.commission_cents));
       return row;
     }));
+    openEmission($("#sale-issue"), sale, "/sales/" + id + "/fiscal");
+    openFiscalDocuments($("#sale-fiscal-form"), "/sales/" + id + "/fiscal", sale.fiscal_documents);
     if (!$("#sale-dialog").open) $("#sale-dialog").showModal();
   } catch (error) {
     if (version === routeVersion) notice(saleForm, error.message, true);
@@ -798,10 +1036,311 @@ function openLabel(order) {
   renderLabel();
 }
 
+const customerForm = $("#customer-form");
+const receptionCustomer = $("#reception-customer");
+const customerOptions = $("#reception-customer-options");
+let customers = [];
+let editedCustomer;
+let requestedCustomer;
+let customerKey = requestKey();
+let highlightedCustomer = -1;
+
+function normalizeCustomerSearch(value) {
+  return value.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+}
+
+function showCustomers() {
+  const query = normalizeCustomerSearch($("#customer-search").value.trim());
+  const digits = query.replace(/\D/g, "");
+  const matches = customers.filter((c) => normalizeCustomerSearch(c.name).includes(query) ||
+    [c.phone, c.customer_doc].some((value) => value.toLowerCase().includes(query) ||
+      (digits && !/[a-z]/.test(query) && value.replace(/\D/g, "").includes(digits))));
+  renderTable($("#customers-table"), ["Cliente", "Telefone", "Cadastro"], matches.map((c) =>
+    [c.name, c.phone || "—", link("Abrir", "#clientes/" + c.id)]), "Nenhum cliente encontrado.");
+}
+
+function closeCustomerOptions() {
+  highlightedCustomer = -1;
+  customerOptions.replaceChildren();
+  customerOptions.hidden = true;
+  receptionCustomer.setAttribute("aria-expanded", "false");
+  receptionCustomer.removeAttribute("aria-activedescendant");
+}
+
+function showCustomerOptions() {
+  closeCustomerOptions();
+  const query = normalizeCustomerSearch(receptionCustomer.value.trim());
+  if (!query || receptionForm.elements.customer_id.value) return;
+  for (const customer of customers) {
+    if (!normalizeCustomerSearch(customer.name).includes(query)) continue;
+    const option = node("li", customer.name);
+    option.id = "reception-customer-option-" + customer.id;
+    option.dataset.customerId = customer.id;
+    option.setAttribute("role", "option");
+    option.setAttribute("aria-selected", "false");
+    option.append(node("small", (customer.phone || "Sem telefone") + " · #" + customer.id));
+    customerOptions.append(option);
+  }
+  customerOptions.hidden = !customerOptions.childElementCount;
+  receptionCustomer.setAttribute("aria-expanded", String(!customerOptions.hidden));
+}
+
+function selectReceptionCustomer(id) {
+  const selected = customers.find((c) => String(c.id) === id);
+  receptionForm.elements.customer_id.value = selected ? id : "";
+  receptionCustomer.value = selected?.name || "";
+  receptionForm.elements.phone.readOnly = Boolean(selected);
+  receptionForm.elements.phone.value = selected?.phone || "";
+  closeCustomerOptions();
+}
+
+function initReceptionCustomerSearch() {
+  receptionCustomer.addEventListener("input", () => {
+    if (receptionForm.elements.customer_id.value) {
+      receptionForm.elements.customer_id.value = "";
+      receptionForm.elements.phone.readOnly = false;
+      receptionForm.elements.phone.value = "";
+    }
+    showCustomerOptions();
+  });
+  receptionCustomer.addEventListener("focus", showCustomerOptions);
+  receptionCustomer.addEventListener("blur", closeCustomerOptions);
+  customerOptions.addEventListener("mousedown", (event) => event.preventDefault());
+  customerOptions.addEventListener("click", (event) => {
+    const option = event.target.closest("[data-customer-id]");
+    if (option) selectReceptionCustomer(option.dataset.customerId);
+  });
+  receptionCustomer.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !customerOptions.hidden) {
+      event.preventDefault();
+      closeCustomerOptions();
+    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      if (customerOptions.hidden) showCustomerOptions();
+      if (customerOptions.hidden) return;
+      event.preventDefault();
+      const options = customerOptions.children;
+      const next = event.key === "ArrowDown" ? highlightedCustomer + 1
+        : highlightedCustomer < 0 ? options.length - 1 : highlightedCustomer - 1;
+      highlightedCustomer = Math.max(0, Math.min(options.length - 1, next));
+      for (const [index, option] of [...options].entries()) {
+        option.setAttribute("aria-selected", String(index === highlightedCustomer));
+      }
+      const active = options[highlightedCustomer];
+      receptionCustomer.setAttribute("aria-activedescendant", active.id);
+      active.scrollIntoView({ block: "nearest" });
+    } else if (event.key === "Enter" && highlightedCustomer >= 0) {
+      event.preventDefault();
+      selectReceptionCustomer(customerOptions.children[highlightedCustomer].dataset.customerId);
+    }
+  });
+}
+
+async function loadCustomerPicker(version) {
+  const result = await api("/customers");
+  if (version !== routeVersion) return;
+  customers = result;
+  const previous = requestedCustomer || receptionForm.elements.customer_id.value;
+  requestedCustomer = null;
+  if (previous) selectReceptionCustomer(String(previous));
+  else if (document.activeElement === receptionCustomer) showCustomerOptions();
+}
+
+async function loadCustomers(id, version) {
+  customerForm.hidden = true;
+  $("#customer-history").hidden = true;
+  const [list, current] = await Promise.all([api("/customers"), id ? api("/customers/" + encodeURIComponent(id)) : null]);
+  if (version !== routeVersion) return;
+  customers = list;
+  editedCustomer = current;
+  customerKey = requestKey();
+  customerForm.reset();
+  notice(customerForm);
+  customerForm.hidden = false;
+  $("#new-customer").hidden = !current;
+  $("#customer-title").textContent = current ? "Editar cliente · #" + current.id : "Novo cliente";
+  if (current) {
+    for (const field of ["name", "phone", "customer_doc", "address"]) customerForm.elements[field].value = current[field];
+    renderTable($("#customer-orders"), ["OS", "Equipamento", "Entrada", "Situação"], current.orders.map((o) =>
+      [link(orderNumber(o.id), "#ordens/" + o.id), o.equipment, dateText(o.received_on), statusPill(o.stage)]),
+      "Este cliente ainda não tem OS.");
+    $("#customer-history").hidden = false;
+  }
+  showCustomers();
+}
+
+function renderQuoteProductPicker() {
+  const query = normalizeCustomerSearch($("#quote-product-search").value.trim());
+  const matches = quoteProducts.filter((p) =>
+    normalizeCustomerSearch([p.name, p.sku, "#" + p.id].join(" ")).includes(query));
+  renderTable($("#quote-product-table"), ["Produto", "Preço", "Estoque", ""], matches.map((p) => [
+    p.name + " · " + (p.sku || "#" + p.id), price(p.price_cents),
+    p.stock || "Sem estoque",
+    button("Adicionar", () => {
+      if (!pickQuoteProduct) return;
+      pickQuoteProduct({ product_id: p.id, name: p.name, quantity_milli: 1000, price_cents: p.price_cents });
+      quoteProductDialog.close();
+    }),
+  ]), "Nenhum produto encontrado.");
+}
+
+async function openQuoteProductPicker(addProduct) {
+  quoteProducts = [];
+  pickQuoteProduct = addProduct;
+  $("#quote-product-search").value = "";
+  $("#quote-product-table").replaceChildren();
+  notice(quoteProductDialog, "Carregando catálogo…");
+  quoteProductDialog.showModal();
+  try {
+    const result = await api("/products");
+    if (!quoteProductDialog.open || pickQuoteProduct !== addProduct) return;
+    quoteProducts = result;
+    notice(quoteProductDialog);
+    renderQuoteProductPicker();
+  } catch (error) {
+    if (quoteProductDialog.open && pickQuoteProduct === addProduct) notice(quoteProductDialog, error.message, true);
+  }
+}
+
+function refreshSalesQuote() {
+  const container = $("#sales-quote-items");
+  const items = quoteLines(container);
+  const totals = quoteLineTotals(container, items);
+  const total = totals.includes(null) ? null : totals.reduce((sum, amount) => sum + amount, 0);
+  $("#sales-quote-total").textContent = total === null ? "—" : price(total);
+  $("#sales-quote-items-empty").hidden = Boolean(items.length);
+  $("#add-sales-quote-product").disabled = items.length >= 60;
+  renderPaymentPreview(salesQuoteForm, "sales-quote", total);
+}
+
+function markSalesQuoteEdited() {
+  salesQuoteDirty = true;
+  salesQuoteEdits++;
+  refreshSalesQuote();
+}
+
+function appendSalesQuoteItem(item) {
+  appendQuoteLine($("#sales-quote-items"), item, markSalesQuoteEdited, $("#add-sales-quote-product"));
+}
+
+function renderSalesQuoteLinks() {
+  $("#sales-quote-title").textContent = salesQuote ? "Orçamento OV " + orderNumber(salesQuote.id) : "Novo orçamento";
+  const path = "/orcamentos-venda/" + salesQuote?.id;
+  const doc = $("#sales-quote-document");
+  doc.hidden = !salesQuote;
+  doc.href = path;
+  const whatsapp = $("#sales-quote-whatsapp");
+  whatsapp.hidden = salesQuote?.quote_whatsapp !== "available";
+  whatsapp.href = path + "/whatsapp";
+}
+
+async function loadSalesQuotes(id, version) {
+  const listing = $("#sales-quotes-list");
+  listing.hidden = Boolean(id);
+  salesQuoteForm.hidden = true;
+  if (!id) {
+    const entries = await api("/sales-quotes");
+    if (version !== routeVersion) return;
+    renderTable($("#sales-quotes-table"), ["Orçamento", "Cliente", "Emissão", "Valor", "Ação"], entries.map((entry) => [
+      "OV " + orderNumber(entry.id), entry.customer, dateText(entry.issued_on), price(entry.total_cents),
+      link("Abrir", "#vendas/orcamentos/" + entry.id),
+    ]), "Nenhum orçamento de venda cadastrado.");
+    return;
+  }
+  const [entry, clients] = await Promise.all([
+    id === "novo" ? null : api("/sales-quotes/" + encodeURIComponent(id)), api("/customers"),
+  ]);
+  if (version !== routeVersion) return;
+  salesQuote = entry;
+  salesQuoteKey = requestKey();
+  salesQuoteDirty = false;
+  salesQuoteEdits = 0;
+  salesQuoteForm.reset();
+  notice(salesQuoteForm);
+  customers = clients;
+  $("#sales-quote-customer").replaceChildren(new Option("Preencher manualmente", ""), ...clients.map((c) =>
+    new Option(c.name + " · " + (c.phone || "sem telefone") + " · #" + c.id, c.id)));
+  $("#sales-quote-items").replaceChildren();
+  if (entry) {
+    const doc = entry.document;
+    for (const [field, value] of Object.entries({
+      customer: entry.customer, phone: entry.phone, customer_doc: doc.customer_doc,
+      quote_days: doc.quote_days || "", card_installments: doc.card_installments || "",
+      pix_price: doc.pix_price_cents == null ? "" : decimalText(doc.pix_price_cents, 2),
+      payment_terms: doc.payment_terms,
+    })) salesQuoteForm.elements[field].value = value;
+    for (const item of doc.items) appendSalesQuoteItem(item);
+  }
+  renderSalesQuoteLinks();
+  refreshSalesQuote();
+  salesQuoteForm.hidden = false;
+}
+
+function initSalesQuotes() {
+  $("#quote-product-search").addEventListener("input", renderQuoteProductPicker);
+  $("#add-order-product").addEventListener("click", () => openQuoteProductPicker((item) => {
+    if ($("#order-items").childElementCount >= 60) return;
+    addOrderItem(item);
+    orderEditVersion++;
+    refreshOrderTotal();
+  }));
+  $("#add-sales-quote-product").addEventListener("click", () => openQuoteProductPicker((item) => {
+    if ($("#sales-quote-items").childElementCount >= 60) return;
+    appendSalesQuoteItem(item);
+    markSalesQuoteEdited();
+  }));
+  salesQuoteForm.addEventListener("input", (event) => {
+    if (event.target.id !== "sales-quote-customer") markSalesQuoteEdited();
+  });
+  $("#sales-quote-customer").addEventListener("change", (event) => {
+    const customer = customers.find((entry) => String(entry.id) === event.target.value);
+    if (!customer) return;
+    for (const [field, value] of [["customer", customer.name], ["phone", customer.phone], ["customer_doc", customer.customer_doc]]) {
+      salesQuoteForm.elements[field].value = value;
+    }
+    markSalesQuoteEdited();
+  });
+  for (const selector of ["#sales-quote-document", "#sales-quote-whatsapp"]) {
+    $(selector).addEventListener("click", (event) => {
+      if (!salesQuoteDirty) return;
+      event.preventDefault();
+      notice(salesQuoteForm, "Salve as alterações do orçamento antes de continuar.", true);
+      $("button[type=submit]", salesQuoteForm).focus();
+    });
+  }
+  handleSubmit(salesQuoteForm, async (data) => {
+    const version = routeVersion;
+    const edits = salesQuoteEdits;
+    const items = quoteLines($("#sales-quote-items"));
+    if (!items.length) throw new Error("Adicione pelo menos um produto.");
+    if (items.some((item) => !item.quantity_milli || item.quantity_milli % 1000 || item.price_cents === null)) {
+      throw new Error("Confira as quantidades e os preços unitários.");
+    }
+    const pix = data.pix_price.trim();
+    const pixPrice = pix ? decimalUnits(pix, 2, 999999999) : null;
+    if (pix && pixPrice === null) throw new Error("Informe um valor válido para o Pix.");
+    const payload = {
+      customer: data.customer, phone: data.phone, customer_doc: data.customer_doc,
+      items, discount_cents: 0, card_installments: Number(data.card_installments || 0),
+      pix_price_cents: pixPrice, quote_days: Number(data.quote_days || 0), payment_terms: data.payment_terms,
+    };
+    const saved = salesQuote
+      ? await api("/sales-quotes/" + salesQuote.id, "PUT", { ...payload, revision: salesQuote.revision })
+      : await api("/sales-quotes", "POST", { ...payload, request_key: salesQuoteKey });
+    if (version !== routeVersion) return;
+    if (!salesQuote) history.replaceState(null, "", "#vendas/orcamentos/" + saved.id);
+    salesQuote = saved;
+    salesQuoteDirty = edits !== salesQuoteEdits;
+    renderSalesQuoteLinks();
+    notice(salesQuoteForm, salesQuoteDirty ? "Orçamento salvo. Há novas alterações para salvar." : "Orçamento salvo.");
+  });
+}
+
 async function route() {
   const version = ++routeVersion;
-  const [view, id] = location.hash.slice(1).split("/");
-  const screen = ["ordens", "produtos", "vendas", "comissoes"].includes(view) ? view : "recepcao";
+  const [view, id, detail] = location.hash.slice(1).split("/");
+  if (quoteProductDialog.open) quoteProductDialog.close();
+  const screen = ["clientes", "ordens", "produtos", "vendas", "comissoes", "faturamento"].includes(view)
+    && document.getElementById(view) ? view : "recepcao";
   document.querySelectorAll(".screen").forEach((section) => { section.hidden = section.id !== screen; });
   document.querySelectorAll("nav a").forEach((anchor) => {
     if (anchor.hash === "#" + screen) anchor.setAttribute("aria-current", "page");
@@ -825,18 +1364,35 @@ async function route() {
     notice(commissionReceivableForm);
     commissionReceivableKey = requestKey();
   }
+  const isSalesQuote = screen === "vendas" && id === "orcamentos";
+  if (screen === "vendas") {
+    $("#sales-quotes").hidden = !isSalesQuote;
+    $("#sales-counter").hidden = isSalesQuote;
+    document.querySelectorAll("[data-sales-view]").forEach((a) => {
+      if ((a.dataset.salesView === "quotes") === isSalesQuote) a.setAttribute("aria-current", "page");
+      else a.removeAttribute("aria-current");
+    });
+  }
   try {
-    if (screen === "ordens" && id) {
+    if (screen === "recepcao") {
+      await Promise.all([refreshReceptionQueue(), loadCustomerPicker(version)]);
+    } else if (screen === "clientes") {
+      await loadCustomers(id, version);
+    } else if (screen === "ordens" && id) {
       const order = await api("/orders/" + encodeURIComponent(id));
       if (version === routeVersion) renderOrder(order);
     } else if (screen === "ordens") {
       await renderOrders(version);
     } else if (screen === "produtos") {
       await loadProducts(version);
+    } else if (isSalesQuote) {
+      await loadSalesQuotes(detail, version);
     } else if (screen === "vendas") {
       await Promise.all([loadProducts(version), loadSales(version), loadSellers(version)]);
     } else if (screen === "comissoes") {
       await loadCommissions(id, version);
+    } else if (screen === "faturamento") {
+      await billing.load(version);
     }
   } catch (error) {
     if (version !== routeVersion) return;
@@ -850,13 +1406,40 @@ async function route() {
 }
 
 function init() {
+  for (const form of document.querySelectorAll(".fiscal-issue")) {
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      void transmitFiscal(form, "emitir");
+    });
+    $("[data-consult]", form).addEventListener("click", () => transmitFiscal(form, "consultar"));
+  }
+  for (const form of document.querySelectorAll(".fiscal-documents")) {
+    handleSubmit(form, async ({ xml }) => {
+      const path = form.dataset.path;
+      if (!xml.size || xml.size > 1000000) throw new Error("Selecione um arquivo XML de até 1 MB.");
+      try {
+        const notes = await api(path, "POST", xml);
+        if (form.dataset.path === path) {
+          form.reset();
+          renderFiscalDocuments(form, notes);
+          notice(form, "XML vinculado.");
+        }
+      } catch (error) {
+        if (form.dataset.path === path) throw error;
+      }
+    });
+  }
   receptionForm.elements.received_on.value = config.today;
   addOptions(searchForm.elements.stage, config.stages);
   addOptions(orderStageForm.elements.stage, config.stages);
   for (let count = 1; count <= config.quote_card_limit; count++) {
     workForm.elements.card_installments.add(new Option(count + "x sem juros", count));
+    salesQuoteForm.elements.card_installments.add(new Option(count + "x sem juros", count));
   }
+  initSalesQuotes();
   initOrderOverview();
+  $("#catalog-search").addEventListener("input", renderCatalog);
+  $("#catalog-stock").addEventListener("change", renderCatalog);
   addOptions(saleForm.elements.payment, config.payments);
   renderCart();
   if (config.network?.url) {
@@ -887,14 +1470,42 @@ function init() {
     labelForm.reset();
   }
 
+  $("#customer-search").addEventListener("input", showCustomers);
+  $("#receive-customer").addEventListener("click", () => {
+    requestedCustomer = editedCustomer.id;
+    location.hash = "recepcao";
+  });
+  initReceptionCustomerSearch();
+  handleSubmit(customerForm, async (data) => {
+    const current = editedCustomer;
+    const version = routeVersion;
+    const saved = current
+      ? await api("/customers/" + current.id, "PUT", {...data, revision: current.revision})
+      : await api("/customers", "POST", {...data, request_key: customerKey});
+    if (version !== routeVersion) return;
+    if (!current) location.hash = "clientes/" + saved.id;
+    else {
+      editedCustomer = {...current, ...saved};
+      customers = customers.map((c) => c.id === saved.id ? saved : c);
+      showCustomers();
+      notice(customerForm, "Cadastro atualizado.");
+    }
+  });
   handleSubmit(receptionForm, async (data) => {
+    if (data.customer_id) data.customer_id = Number(data.customer_id);
+    else delete data.customer_id;
     newOrder = await api("/orders", "POST", { ...data, request_key: receptionKey });
     receptionKey = requestKey();
     receptionForm.reset();
+    selectReceptionCustomer("");
     receptionForm.elements.received_on.value = today();
     $("#reception-result-title").textContent = "Entrada salva · OS " + orderNumber(newOrder.id);
     $("#new-order").href = "#ordens/" + newOrder.id;
     $("#reception-result").hidden = false;
+    if (!$("#recepcao").hidden) {
+      void refreshReceptionQueue();
+      loadCustomerPicker(routeVersion).catch(() => notice(receptionForm, "Entrada salva. Reabra a recepção para atualizar os clientes.", true));
+    }
     if (!$("#recepcao").hidden && !labelDialog.open) {
       $("#new-label").focus();
       openLabel(newOrder);
@@ -950,6 +1561,7 @@ function init() {
       if (activeOrder === order) {
         activeOrder = updated;
         renderOrderStatus(updated);
+        $("#order-issue").dataset.revision = updated.revision;
         notice(orderStageForm, "Situação atualizada.");
       }
     } finally {
@@ -960,7 +1572,8 @@ function init() {
     const order = activeOrder;
     const version = orderEditVersion;
     const { work_needed, discount, quote_days, phone, pix_price, service_price, card_installments, ...documentData } = data;
-    documentData.items = orderItems();
+    documentData.fiscal_codes = readFiscalCodes(workForm, documentData);
+    documentData.items = quoteLines($("#order-items"));
     if (documentData.items.some((item) => !item.name || !item.quantity_milli || item.price_cents === null)) {
       throw new Error("Confira a descrição, a quantidade e o valor unitário dos itens.");
     }
@@ -982,6 +1595,7 @@ function init() {
         activeOrder = updated;
         if (newOrder?.id === updated.id) newOrder = updated;
         savedOrderEditVersion = version;
+        openEmission($("#order-issue"), updated, "/orders/" + updated.id + "/fiscal");
         renderQuoteAction(updated);
         $("#order-phone-fact").textContent = updated.phone || "—";
         notice(workForm, "Ordem de serviço salva.");
@@ -993,10 +1607,13 @@ function init() {
 
   $("#cancel-product").addEventListener("click", () => editProduct(null));
   handleSubmit(productForm, async (data) => {
+    data.fiscal_codes = readFiscalCodes(productForm, data);
     const input = data.price.trim().replace(",", ".");
     if (!/^\d{1,7}(\.\d{1,2})?$/.test(input)) throw new Error("Informe um preço válido, por exemplo 19,90.");
     const [whole, decimal = ""] = input.split(".");
     data.price_cents = Number(whole) * 100 + Number(decimal.padEnd(2, "0"));
+    data.cost_cents = data.cost.trim() ? decimalUnits(data.cost, 2, 999999999) : null;
+    if (data.cost.trim() && data.cost_cents === null) throw new Error("Informe um custo válido, por exemplo 19,90.");
     data.stock = Number(data.stock);
     if (activeProduct) {
       data.revision = activeProduct.revision;
@@ -1211,6 +1828,346 @@ function init() {
   window.addEventListener("hashchange", route);
   route();
 }
+
+const billing = (() => {
+  let billingInitialized = false;
+  let billingData;
+  let billingRequest = 0;
+  let billingOrder;
+  let billingPayable;
+  let billingPayableKey;
+  let billingFixedCost;
+  const billingAmountLimit = 999999999999999;
+
+  function overdue(entry) {
+    return !entry.paid_on && Boolean(entry.due_on) && entry.due_on < today();
+  }
+
+  function billingStatus(entry, missing = false) {
+    if (missing) return node("span", "A lançar", "billing-status");
+    if (entry.paid_on) return node("span", "Pago", "billing-status paid");
+    return overdue(entry) ? node("span", "Vencido", "billing-status overdue") : node("span", "Pendente", "billing-status pending");
+  }
+
+  function billingDate(entry) {
+    if (entry.paid_on) return dateText(entry.paid_on);
+    return entry.due_on ? dateText(entry.due_on) : "—";
+  }
+
+  function renderBillingOrders() {
+    if (!billingData) return;
+    const search = $("#billing-order-search").value.trim().toLocaleLowerCase("pt-BR");
+    const status = $("#billing-order-status").value;
+    const entries = billingData.orders.filter((entry) => {
+      const current = entry.paid_on ? "paid" : entry.revision ? "pending" : "new";
+      const label = [orderNumber(entry.id), entry.customer, entry.equipment].join(" ").toLocaleLowerCase("pt-BR");
+      return (!status || status === current || (status === "overdue" && entry.revision && overdue(entry))) && label.includes(search.replace(/^#/, ""));
+    });
+    renderTable($("#billing-order-table"), ["OS", "Equipamento e cliente", "Pagamento", "Valor", "Vencimento / pagamento", "Ação"],
+      entries.map((entry) => {
+        const equipment = node("strong", entry.equipment);
+        equipment.append(node("small", entry.customer + " · " + entry.stage, "commission-note"));
+        const status = billingStatus(entry, !entry.revision);
+        const payment = node("div");
+        payment.append(status);
+        if (entry.payment) payment.append(node("small", entry.payment, "commission-note"));
+        const value = entry.amount_cents !== null ? price(entry.amount_cents) :
+          entry.quote_cents !== null ? price(entry.quote_cents) + " · orçamento" : "—";
+        return [
+          link("#" + orderNumber(entry.id), "#ordens/" + entry.id), equipment, payment, value,
+          billingDate(entry), button(entry.revision ? "Editar pagamento" : "Lançar pagamento", () => openBillingOrder(entry)),
+        ];
+      }), "Nenhuma OS encontrada para esse filtro.");
+  }
+
+  function renderBillingPayables() {
+    if (!billingData) return;
+    const category = $("#billing-payable-category").value;
+    const status = $("#billing-payable-status").value;
+    const modality = $("#billing-payable-modality").value;
+    const entries = billingData.payables.filter((entry) =>
+      (!category || category === entry.category) && (!status || status === (entry.paid_on ? "paid" : "pending") || (status === "overdue" && overdue(entry))) &&
+      (!modality || modality === (entry.fixed_cost_id ? "fixed" : "one_off")));
+    renderTable($("#billing-payable-table"), ["Categoria", "Descrição", "Pagamento", "Valor", "Vencimento / pagamento", "Ação"],
+      entries.map((entry) => {
+        const details = node("strong", entry.employee || entry.description);
+        if (entry.employee) {
+          const reference = entry.competence.split("-").reverse().join("/");
+          details.append(node("small", [reference, entry.description].filter(Boolean).join(" · "), "commission-note"));
+        }
+        const kind = node("span", entry.category === "salary" ? "Salário" : "Conta");
+        if (entry.fixed_cost_id) kind.append(node("small", "Custo fixo mensal", "commission-note"));
+        return [kind, details, billingStatus(entry),
+          price(entry.amount_cents), billingDate(entry), button("Editar", () => openBillingPayable(entry))];
+      }), "Nenhuma despesa encontrada para esse filtro.");
+  }
+
+  function renderFixedCosts(plans) {
+    renderTable($("#billing-fixed-table"), ["Categoria", "Descrição", "Valor mensal", "Dia do vencimento", "Ação"],
+      plans.map((plan) => [
+        plan.category === "salary" ? "Salário" : "Conta", plan.employee || plan.description,
+        price(plan.amount_cents), plan.due_day, button("Editar recorrência", () => openFixedCost(plan)),
+      ]), "Nenhum custo fixo mensal ativo.");
+  }
+
+  function renderBillingProducts(products) {
+    renderTable($("#billing-product-table"), ["Produto", "Qtd.", "Venda líquida", "Custo total", "Comissão", "Margem após comissão"],
+      products.map((product) => {
+        const missing = product.unknown_quantity;
+        const coverage = (value, empty) => {
+          if (value === null) return empty;
+          const detail = node("span", price(value));
+          if (missing) detail.append(node("small", missing + " un. sem custo", "commission-note"));
+          return detail;
+        };
+        return [product.name, product.quantity, price(product.sales_cents), coverage(product.known_cost_cents, "Sem custo cadastrado"),
+          price(product.commission_cents), coverage(product.known_margin_cents, "Indisponível")];
+      }), "Nenhum produto vendido nesse mês.");
+  }
+
+  function renderBillingSummary(summary) {
+    const revenue = summary.sales_cents + summary.orders_paid_cents;
+    const paid = summary.bills_paid_cents + summary.salaries_paid_cents + summary.commission_paid_cents;
+    const cards = [
+      ["Total recebido no mês", revenue], ["Total pago no mês", paid],
+      ["A receber em OS", summary.orders_due_cents], ["Despesas a pagar", summary.payables_due_cents],
+    ];
+    $("#billing-summary").replaceChildren(...cards.map(([label, amount]) => {
+      const card = node("div");
+      card.append(node("span", label), node("strong", price(amount)));
+      return card;
+    }));
+    const totals = [
+      ["Vendas de balcão", summary.sales_cents], ["Pagamentos de OS", summary.orders_paid_cents],
+      ["Contas pagas", summary.bills_paid_cents], ["Salários pagos", summary.salaries_paid_cents],
+      ["Comissões pagas", summary.commission_paid_cents], ["Saldo das movimentações registradas", revenue - paid],
+    ];
+    $("#billing-cash").replaceChildren(...totals.map(([label, amount]) => {
+      const row = node("div");
+      row.append(node("dt", label), node("dd", price(amount)));
+      return row;
+    }));
+  }
+
+  async function loadBilling(version = routeVersion) {
+    if (!billingInitialized) {
+      initBilling();
+      billingInitialized = true;
+    }
+    const month = $("#billing-month").value;
+    const request = ++billingRequest;
+    const content = $("#billing-content");
+    content.hidden = true;
+    notice($("#faturamento"));
+    try {
+      const data = await api("/billing?month=" + encodeURIComponent(month));
+      if (version !== routeVersion || request !== billingRequest) return false;
+      billingData = data;
+      renderBillingSummary(data.summary);
+      renderBillingOrders();
+      renderBillingProducts(data.products);
+      renderBillingPayables();
+      renderFixedCosts(data.fixed_costs || []);
+      renderTable($("#billing-commission-table"), ["Vendedor", "Saldo a pagar", "Ação"],
+        data.sellers.map((seller) => [seller.name, price(seller.balance_cents), link("Extrato", "#comissoes/" + seller.id)]),
+        "Nenhuma comissão a pagar.");
+      $("#billing-employees").textContent = data.employees.map((employee) => employee.name).join(", ") ||
+        "Cadastre um funcionário para lançar o salário.";
+      content.hidden = false;
+      return true;
+    } catch (error) {
+      if (version !== routeVersion || request !== billingRequest) return false;
+      throw error;
+    }
+  }
+
+  function billingDecimal(cents) {
+    return cents == null ? "" : (cents / 100).toFixed(2).replace(".", ",");
+  }
+
+  function billingAmount(value) {
+    const amount = decimalUnits(value, 2, billingAmountLimit, 13);
+    if (!amount) throw new Error("Informe um valor maior que zero, por exemplo 150,00.");
+    return amount;
+  }
+
+  function syncBillingStatus(form) {
+    const paid = form.elements.status.value === "paid";
+    for (const label of form.querySelectorAll("[data-paid]")) {
+      label.hidden = !paid;
+      const control = $("input, select", label);
+      control.required = paid;
+      control.disabled = !paid;
+    }
+  }
+
+  function openBillingOrder(entry) {
+    billingOrder = entry;
+    const form = $("#billing-order-form");
+    form.reset();
+    notice(form);
+    $("#billing-order-title").textContent = "Pagamento da OS #" + orderNumber(entry.id);
+    $("#billing-order-info").textContent = [entry.equipment, entry.customer].join(" · ");
+    form.elements.amount.value = billingDecimal(entry.amount_cents ?? entry.quote_cents);
+    form.elements.due_on.value = entry.due_on || "";
+    form.elements.paid_on.max = today();
+    form.elements.paid_on.value = entry.paid_on || today();
+    form.elements.payment.value = entry.payment || "";
+    form.elements.status.value = entry.paid_on ? "paid" : "pending";
+    syncBillingStatus(form);
+    $("#billing-order-dialog").showModal();
+  }
+
+  function syncPayableCategory(form) {
+    const salary = form.elements.category.value === "salary";
+    const linked = Boolean(billingPayable?.fixed_cost_id);
+    for (const label of form.querySelectorAll("[data-salary]")) {
+      label.hidden = !salary;
+      const control = $("input, select", label);
+      control.required = salary;
+      control.disabled = !salary || linked;
+    }
+    form.elements.description.required = !salary;
+    $("#billing-description-label").textContent = salary ? "Descrição (opcional)" : "Descrição";
+  }
+
+  function syncPayableModality(form) {
+    const first = form.elements.modality.value === "fixed" && !billingPayable?.fixed_cost_id;
+    $("#billing-due-label").textContent = first ? "Primeiro vencimento" : "Vencimento";
+    $("#billing-fixed-help").hidden = !first;
+  }
+
+  function openBillingPayable(entry) {
+    billingPayable = entry;
+    billingPayableKey = requestKey();
+    const form = $("#billing-payable-form");
+    form.reset();
+    notice(form);
+    $("#billing-payable-title").textContent = entry ? "Editar despesa" : "Nova despesa";
+    const employee = form.elements.employee_id;
+    employee.replaceChildren(new Option(billingData.employees.length ? "Selecione" : "Cadastre um funcionário primeiro", ""));
+    for (const person of billingData.employees) employee.add(new Option(person.name, person.id));
+    if (entry?.employee_id) employee.value = entry.employee_id;
+    form.elements.category.value = entry?.category || "bill";
+    form.elements.category.disabled = Boolean(entry?.fixed_cost_id);
+    form.elements.modality.value = entry?.fixed_cost_id ? "fixed" : "one_off";
+    form.elements.modality.disabled = Boolean(entry?.fixed_cost_id);
+    form.elements.description.value = entry?.description || "";
+    form.elements.competence.value = entry?.competence || $("#billing-month").value;
+    form.elements.amount.value = billingDecimal(entry?.amount_cents);
+    form.elements.due_on.value = entry?.due_on || today();
+    form.elements.paid_on.max = today();
+    form.elements.paid_on.value = entry?.paid_on || today();
+    form.elements.status.value = entry?.paid_on ? "paid" : "pending";
+    syncPayableCategory(form);
+    syncPayableModality(form);
+    syncBillingStatus(form);
+    $("#billing-payable-dialog").showModal();
+  }
+
+  function openFixedCost(plan) {
+    billingFixedCost = plan;
+    const form = $("#billing-fixed-form");
+    form.reset();
+    notice(form);
+    $("#billing-fixed-info").textContent = plan.employee ? "Salário de " + plan.employee : plan.description;
+    form.elements.description.value = plan.description;
+    form.elements.description.required = plan.category === "bill";
+    $("#billing-fixed-description-label").textContent = plan.category === "bill" ? "Descrição" : "Descrição (opcional)";
+    form.elements.amount.value = billingDecimal(plan.amount_cents);
+    form.elements.due_day.value = plan.due_day;
+    $("#billing-fixed-dialog").showModal();
+  }
+
+  async function finishBillingEdit(dialog, message, version) {
+    dialog.close();
+    if (version !== routeVersion) return;
+    try {
+      if (await loadBilling(version)) notice($("#faturamento"), message);
+    } catch {
+      if (version === routeVersion) notice($("#faturamento"), message + " Atualize a página para recarregar os dados.", true);
+    }
+  }
+
+  function initBilling() {
+    const month = $("#billing-month");
+    month.value = config.today.slice(0, 7);
+    month.addEventListener("change", () => {
+      if (!month.value) {
+        notice($("#faturamento"), "Selecione um mês.", true);
+        return;
+      }
+      loadBilling().catch((error) => notice($("#faturamento"), error.message, true));
+    });
+    const views = [...$("#billing-views").querySelectorAll("button")];
+    for (const view of views) {
+      view.addEventListener("click", () => {
+        for (const tab of views) {
+          tab.setAttribute("aria-pressed", String(tab === view));
+          document.getElementById(tab.dataset.panel).hidden = tab !== view;
+        }
+      });
+    }
+    $("#billing-order-search").addEventListener("input", renderBillingOrders);
+    $("#billing-order-status").addEventListener("change", renderBillingOrders);
+    $("#billing-payable-category").addEventListener("change", renderBillingPayables);
+    $("#billing-payable-status").addEventListener("change", renderBillingPayables);
+    $("#billing-payable-modality").addEventListener("change", renderBillingPayables);
+    $("#billing-new-payable").addEventListener("click", () => openBillingPayable(null));
+    const orderForm = $("#billing-order-form");
+    const payableForm = $("#billing-payable-form");
+    const employeeForm = $("#billing-employee-form");
+    addOptions(orderForm.elements.payment, config.payments);
+    for (const form of [orderForm, payableForm]) {
+      form.elements.status.addEventListener("change", () => syncBillingStatus(form));
+    }
+    payableForm.elements.category.addEventListener("change", () => syncPayableCategory(payableForm));
+    payableForm.elements.modality.addEventListener("change", () => syncPayableModality(payableForm));
+
+    const employeeDialog = $("#billing-employee-dialog");
+    $("#billing-new-employee").addEventListener("click", () => {
+      employeeForm.reset();
+      notice(employeeForm);
+      employeeDialog.showModal();
+    });
+    handleSubmit(employeeForm, async (data) => {
+      const version = routeVersion;
+      await api("/employees", "POST", data);
+      await finishBillingEdit(employeeDialog, "Cadastro do funcionário salvo.", version);
+    });
+    handleSubmit(orderForm, async (data) => {
+      const version = routeVersion;
+      await api("/orders/" + billingOrder.id + "/charge", "PUT", {
+        revision: billingOrder.revision, amount_cents: billingAmount(data.amount),
+        due_on: data.due_on || null, paid_on: data.paid_on || null, payment: data.payment,
+      });
+      await finishBillingEdit($("#billing-order-dialog"), "Pagamento da OS salvo.", version);
+    });
+    handleSubmit(payableForm, async (data) => {
+      const version = routeVersion;
+      const entry = billingPayable;
+      await api(entry ? "/payables/" + entry.id : "/payables", entry ? "PUT" : "POST", {
+        ...data, category: data.category ?? entry?.category,
+        employee_id: data.employee_id ? Number(data.employee_id) : entry?.fixed_cost_id ? entry.employee_id : null,
+        competence: data.competence ?? entry?.competence,
+        revision: entry?.revision, request_key: billingPayableKey,
+        amount_cents: billingAmount(data.amount), paid_on: data.paid_on || null,
+      });
+      await finishBillingEdit($("#billing-payable-dialog"), "Despesa salva.", version);
+    });
+    handleSubmit($("#billing-fixed-form"), async (data) => {
+      const version = routeVersion;
+      const plan = billingFixedCost;
+      await api("/fixed-costs/" + plan.id, "PUT", {
+        ...data, revision: plan.revision, amount_cents: billingAmount(data.amount), due_day: Number(data.due_day),
+      });
+      await finishBillingEdit($("#billing-fixed-dialog"),
+        data.status === "ended" ? "Recorrência encerrada." : "Custo fixo atualizado.", version);
+    });
+  }
+
+  return { load: loadBilling };
+})();
 
 api("/config").then((result) => {
   config = result;

@@ -2,6 +2,14 @@
 
 Aplicação local para entrada de equipamentos, ordens de serviço, etiquetas e vendas de balcão. Depois de iniciada, funciona sem internet e guarda os dados em SQLite no computador da loja.
 
+## Instalar no Windows de 64 bits
+
+Abra **Instalar-Loja-Windows-x64.exe** e, ao terminar, escolha **Abrir a loja agora**. Nas próximas vezes, use **Sistema da Loja** no menu Iniciar ou na área de trabalho. O programa inicia o servidor no computador e abre o navegador. Mantenha a janela da loja aberta durante o uso. No primeiro acesso, crie o administrador.
+
+A instalação é por usuário e inclui o Python e as dependências. Uma instalação nova cria um catálogo vazio. Os bancos de vendas e estoque e a configuração fiscal ficam em `%LOCALAPPDATA%\OverSystem\Loja\dados`, fora da pasta do programa. Use sempre o mesmo usuário do Windows para operar a loja. Em **Fiscal**, configure o emitente e envie o A1 original. A senha fica no Gerenciador de Credenciais desse usuário.
+
+Para usar um catálogo existente do Messenger Bot desde o primeiro acesso, execute `"%LOCALAPPDATA%\Programs\OverSystemLoja\Loja.exe" --abrir --catalog-database "C:\caminho\produtos.db"` no Prompt de Comando e use esses argumentos também no atalho. O estoque e as vendas da instalação Linux exigem migração dos dois bancos antes de operar com dados reais. Para etiquetas, configure a variável de usuário `LOJA_IMPRESSORA_WINDOWS` com o nome da fila da impressora térmica compatível com ESC/POS e reabra a loja. Para usar outras estações, configure o HTTPS como descrito em **Usar em outros computadores**.
+
 ## Iniciar no Linux
 
 É necessário ter Python 3.10 ou superior, a base de fusos horários do sistema e um navegador atual. Rode na pasta do projeto:
@@ -12,11 +20,23 @@ python3 loja.py
 
 Abra [127.0.0.1:8765](http://127.0.0.1:8765) no navegador e mantenha o programa em execução enquanto estiver usando a loja. Se a porta estiver ocupada, use `python3 loja.py --port 8766` e abra a porta indicada no terminal.
 
+## Usuários e permissões
+
+No primeiro acesso pelo endereço local do computador que roda a loja, crie o administrador. Em **Usuários e permissões**, cadastre cada funcionário com uma senha individual. Contas novas podem atender clientes, trabalhar em OS, produtos e vendas. Selecione o usuário, marque os setores adicionais e clique em **Salvar permissões**. A alteração vale na próxima solicitação. Recarregue a página do funcionário para atualizar os menus.
+
+Para cancelar uma venda, abra **Vendas → Histórico → Detalhes → Cancelar venda**, informe o motivo e confirme. É preciso ter acesso a **Finanças e faturamento**. A venda permanece no histórico como cancelada, os itens voltam ao estoque e as comissões em aberto são estornadas. O sistema deixa a venda pendente de revisão quando há nota de produção vinculada, envio fiscal em andamento em produção ou comissão em período fechado. A devolução de pagamentos é feita pelo meio usado na venda.
+
 ## Usar em outros computadores
 
-No PC da loja, inicie com `python3 loja.py --lan 192.168.1.8/24`, usando o IPv4 e a máscara reais da rede. Abra [127.0.0.1:8765](http://127.0.0.1:8765) nesse PC e clique em **Acesso na rede** para consultar o endereço e o código. Nos outros computadores, abra o endereço indicado e entre com o código. Todos usam os mesmos dados, e a impressão USB sai no computador que roda o sistema.
+Use um certificado TLS próprio para o servidor web, emitido por uma autoridade confiável nos computadores da loja, com o IP da rede e 127.0.0.1 nos nomes alternativos (SAN). Mantenha a chave privada no servidor, com permissão 600. O A1 fiscal tem outra finalidade.
 
-O acesso usa HTTP na rede privada da loja. Use uma rede confiável, mantenha a porta restrita a essa rede e deixe o computador anfitrião ligado durante o uso. Se o IP do PC mudar, atualize o endereço usado em `--lan`. Para uso apenas no próprio computador, inicie como de costume, sem `--lan`.
+```bash
+./.venv/bin/python loja.py --lan 192.168.1.8/24 --tls-cert servidor.pem --tls-key servidor.key
+```
+
+Substitua o IP e os caminhos pelos da instalação. No servidor, abra **https://127.0.0.1:8765**. Nos demais computadores, use o endereço HTTPS indicado em **Acesso na rede**. Se o navegador alertar sobre o certificado, confira o endereço e a autoridade instalada antes de entrar. Para usar apenas o computador da loja, o comando local da primeira seção continua válido.
+
+O administrador pode desativar ou reativar funcionários, redefinir suas senhas e encerrar sessões em **Usuários e permissões**. Desativação e troca de senha encerram as sessões anteriores. Após cinco falhas de login, o sistema aplica espera progressiva por usuário e IP.
 
 ## Gerar rascunho do laudo com IA
 
@@ -56,20 +76,50 @@ Em **Recebimentos**, preencha **Descrição** e **Valor a receber (R$)** para la
 
 Para usar o histórico do programa antigo, selecione um CSV da pasta `Vendedores` no formulário **Importar histórico**. Confira o nome do vendedor antes de importar. O sistema traz as comissões e os pagamentos que constam no arquivo e reconhece os lançamentos de uma importação anterior. As vendas históricas aparecem no relatório de comissões e não movimentam o estoque atual.
 
+## Entrada de produtos de fornecedores
+
+Em **Entradas de estoque**, use **Consultar NF-e recebidas** com o CNPJ e o certificado A1 configurados, ou **Importar XML do fornecedor** se tiver o arquivo completo da NF-e. A consulta lê os lotes disponíveis no Ambiente Nacional de produção. Quando a SEFAZ retorna só o resumo, obtenha o XML com o fornecedor ou pelo Portal da NF-e e importe-o. Quando o lote acaba ou a SEFAZ bloqueia a consulta, o botão fica disponível após uma hora. [Nota Técnica da distribuição NF-e](https://www.nfe.fazenda.gov.br/portaL/exibirArquivo.aspx?AspxAutoDetectCookieSupport=1&conteudo=uWO2d%2FgTuWg%3D)
+
+Para localizar uma NF-e específica, cole os 44 caracteres da chave do DANFE em **Chave de acesso da NF-e** e clique em **Consultar pela chave**. A tela informa o código devolvido pela SEFAZ e guarda o resultado da última consulta. A consulta por chave preserva o avanço da busca em lotes.
+
+Para XML importado ou de origem antiga, clique em **Verificar na SEFAZ**. O recebimento vinculado à NF-e usa os itens do XML completo retornado pelo serviço. Enquanto só houver resumo, o arquivo permanece pendente. Selecione **Conferir itens**, associe cada item de estoque a um produto do catálogo ou cadastre um produto novo e confirme as quantidades recebidas. O custo sugerido pelo XML considera o valor do item após o desconto, dividido pela quantidade comercial. Confira o custo por unidade de estoque, especialmente se a mercadoria vier em caixas ou com frete. Para um produto já cadastrado, você pode usar o custo informado nas próximas vendas. Um produto novo precisa de preço de venda para entrar no catálogo compartilhado. O saldo só muda depois de **Confirmar entrada no estoque**.
+
+Use **Lançar manualmente** para informar o fornecedor, a data e os produtos sem importar o XML. Se tiver a chave da NF-e, informe-a também para evitar que a mesma compra seja lançada de novo pelo XML ou pela consulta. A lista **Entradas lançadas** mantém o registro dos produtos, das quantidades e dos custos informados.
+
 ## Notas fiscais e Reforma Tributária de 2027
 
+### Configuração inicial pela tela
+
+No próprio computador da loja, entre como administrador e abra **Fiscal → Configurar emissão**. Preencha o CNPJ, a razão social e o ambiente. Em **NFC-e de vendas** e **NFS-e de serviços**, preencha as séries, a numeração e os parâmetros dos tipos de nota que a loja usa. Os dados de produto e as alíquotas mensais da NFC-e também ficam nessa tela. Use os dados fornecidos pela contabilidade e comece pela homologação. Ao salvar o cadastro, envie o certificado A1 pela mesma tela.
+
+O programa salva a configuração em `dados/fiscal.json` ou no caminho indicado por `LOJA_FISCAL_CONFIG`. Se já houver configuração, a tela carrega os dados ao abrir. Se já houver certificado configurado pelo campo `certificado` e pela variável `LOJA_FISCAL_SENHA`, ele continua em uso para o mesmo emitente até o envio de outro certificado pela tela.
+
+Em **Transição no ambiente de teste**, preencha **Testar IBS/CBS a partir de** para programar a troca em homologação. Por exemplo, com **31/12/2026**, a NFC-e e a NFS-e de teste saem sem os grupos de IBS/CBS até 30/12. As novas notas de teste geradas desde 31/12 usam o leiaute e os parâmetros de IBS/CBS configurados. Antes da virada, cadastre os códigos nos produtos e nas OS, as alíquotas mensais da NFC-e e o leiaute aplicável à NFS-e.
+
+### Atualizar o certificado digital A1
+
+No computador que executa a loja, abra o sistema pelo endereço local com um usuário que tenha permissão fiscal. Vá a **Fiscal**, selecione o arquivo renovado `.pfx` ou `.p12`, digite a senha e clique em **Salvar certificado**. A tela mostra a razão social, o CNPJ do emitente, o ambiente de emissão e a validade do certificado. O programa valida o arquivo, a senha, o CNPJ e as datas antes de aplicar a troca. O certificado passa a valer no sistema para as próximas emissões e consultas de NFC-e e NFS-e sem reiniciar.
+
+O envio pela tela usa o cofre de senhas do desktop Linux (Secret Service, Python do sistema com PyGObject e typelib Secret 1). Inicie a loja na sessão Linux do operador com o cofre desbloqueado. O arquivo local guarda o PFX e a referência ao segredo. Na inicialização, certificados antigos são migrados após confirmar a leitura da senha no cofre. Se o terminal indicar migração pendente, desbloqueie o cofre e reinicie. Cópias antigas podem conter a senha. Para recuperação em outro computador, mantenha o A1 original e sua senha sob guarda separada.
+
+### Emitir e consultar notas
+
+- Em **Fiscal → Histórico de transações**, use a busca e os filtros de tipo de nota e mês para encontrar vendas e ordens de serviço. **Abrir NFC-e** ou **Abrir NFS-e** leva aos controles de emissão, consulta e XML do registro. A situação acompanha o ambiente fiscal selecionado. Para serviços, o histórico mostra o valor bruto lançado na OS, e o valor final é confirmado na hora de emitir.
 - Em **Produtos e estoque → Dados fiscais do produto**, registre NCM, CFOP de referência, CST/CSOSN do ICMS, atividade do Simples Nacional (`cAtivSN`), CST do IBS/CBS e `cClassTrib` quando aplicável. As vendas novas guardam uma cópia dos códigos de cada produto. Confirme o CFOP e a tributação da operação no emissor.
 - Na OS, classifique os itens extras como **Peça ou produto** ou **Serviço**. Os itens do catálogo entram como produto e os avulsos antigos aparecem como **A classificar**. A tela **Dados fiscais do serviço principal** mostra os valores brutos por tipo e permite guardar os códigos usados na NFS-e.
-- Em **Vendas → Histórico → Detalhes → Notas fiscais da venda**, abra o emissor Sebrae. Depois de emitir, baixe o XML com protocolo no emissor e use **Vincular XML**. O histórico aceita NF-e (55) e NFC-e (65).
-- Em **Ordens de serviço → Notas fiscais da OS**, abra o Emissor Nacional para serviços prestados em Montes Claros/MG. Baixe o XML da NFS-e no portal e vincule-o à OS. Também é possível vincular a NF-e ou NFC-e referente às peças, conforme a operação.
+- Em **Vendas → Histórico → Detalhes → Notas fiscais da venda**, use **Emitir NFC-e**. Para uma nota autorizada em outro emissor, use **Vincular XML**. O histórico aceita NF-e (55) e NFC-e (65).
+- Alterações em **Produtos → Dados fiscais** são aplicadas às vendas já registradas ao montar uma nova NFC-e ou corrigir um envio rejeitado. Reabra a venda para conferir os códigos atuais. Consultas e reenvios de um XML já assinado usam os dados daquele envio.
+- Para revenda interna ao consumidor final com ICMS-ST já recolhido, a NFC-e aceita CFOP 5.405 com CSOSN 500. Informe também o CEST no perfil do produto em **Fiscal → Configurar emissão → NFC-e de vendas**, junto com origem, GTIN e unidade.
+- Na emissão de NFC-e, informe o tipo real de integração do pagamento. Para cartão integrado, preencha o CNPJ da instituição de pagamento e o código de autorização do comprovante. Para Pix, selecione chave/QR fixo ou QR gerado para a venda. Na segunda opção, informe também o ID EndToEnd do comprovante.
+- Em **Ordens de serviço → Notas fiscais da OS**, use **Emitir NFS-e** para serviços prestados em Montes Claros/MG. **Vincular XML** também aceita a NFS-e emitida no portal e a NF-e ou NFC-e referente às peças, conforme a operação.
 - Os XMLs ficam no banco local e aparecem com o ambiente de produção ou homologação. A importação confere a estrutura e impede o vínculo da mesma chave e ambiente a dois registros. Consulte a situação fiscal da nota no emissor. **Desvincular** elimina a cópia local; o cancelamento fiscal é feito no emissor.
 
-Os campos são referências para a emissão externa, sem cálculo de alíquotas pelo sistema da loja. Confirme com a contabilidade os códigos aplicáveis e se o IBS/CBS da empresa é recolhido no DAS ou no regime regular. Os leiautes usam grupos diferentes conforme essa opção. Consulte a [NT 2026.005 para NF-e/NFC-e](https://www.nfe.fazenda.gov.br/portal/exibirArquivo.aspx?conteudo=zSgnErINMF8%3D), a [NT 009 para NFS-e](https://www.gov.br/nfse/pt-br/noticias/publicada-a-nota-tecnica-009-da-nfs-e) e as [orientações de Montes Claros](https://financas.montesclaros.mg.gov.br/pagina/nota-fiscal-de-servicos-eletronica-nacional).
+Confirme com a contabilidade os códigos e alíquotas aplicáveis e se o IBS/CBS da empresa é recolhido no DAS ou no regime regular. Os leiautes usam grupos diferentes conforme essa opção. Consulte a [NT 2026.005 para NF-e/NFC-e](https://www.nfe.fazenda.gov.br/portal/exibirArquivo.aspx?conteudo=zSgnErINMF8%3D), a [NT 009 para NFS-e](https://www.gov.br/nfse/pt-br/noticias/publicada-a-nota-tecnica-009-da-nfs-e) e as [orientações de Montes Claros](https://financas.montesclaros.mg.gov.br/pagina/nota-fiscal-de-servicos-eletronica-nacional).
 
 ## Faturamento da loja
 
 - Em **Equipamentos**, use **Lançar pagamento** na OS e informe o valor acordado. O orçamento preenche o valor inicial para conferência. Selecione **Pago** e informe a data e a forma de pagamento ao receber.
-- Em **Produtos e estoque**, informe o **Custo unitário (R$)**. Cada nova venda guarda o custo vigente, e **Produtos vendidos** mostra os valores após descontos, custos, comissões e margem. Vendas anteriores ao cadastro do custo ficam com o custo em aberto no relatório.
+- Em **Produtos e estoque**, informe o **Custo unitário (R$)**. Cada nova venda guarda o custo vigente. Em **Faturamento → Produtos vendidos**, o **Valor após comissão** é a venda líquida após descontar a comissão, mesmo quando falta o custo. A **Margem** também deduz o custo e leva em conta as unidades com custo registrado na venda.
 - Em **Contas e salários**, use **Cadastrar funcionário** e depois **Nova despesa** para lançar contas ou salários por mês de referência. Para dar baixa, edite a despesa e informe a data de pagamento. As comissões a pagar abrem o extrato do vendedor.
 - Selecione **Custo fixo mensal** ao lançar uma conta ou um salário que se repete. O sistema usa o primeiro vencimento como referência e gera as parcelas até o mês atual ao abrir o faturamento. Você pode editar o valor e o vencimento das próximas parcelas ou encerrar a recorrência na lista **Custos fixos mensais**.
 - Use **Mês do faturamento** para consultar as vendas e os pagamentos do período. Os totais pendentes abrangem lançamentos de qualquer mês.
@@ -102,4 +152,22 @@ No primeiro acesso, a loja vincula os produtos antigos ao catálogo compartilhad
 
 Ordens de serviço, vendas e comissões ficam em `dados/loja.sqlite3`. Para usar outro banco para esses registros, passe `--database /caminho/loja.sqlite3`. Para um backup completo, com a loja e o bot fechados, guarde uma cópia desse arquivo e de `produtos.db`. A integração usa o modo de diário de rollback do SQLite para gravar a venda e baixar o estoque juntos.
 
-O banco guarda os dados da recepção, das vendas e do estoque. No modo de rede, o código de acesso fica em um arquivo `.acesso-rede` ao lado do banco.
+O banco guarda os dados da recepção, das vendas e do estoque. As contas e permissões ficam no mesmo banco da loja.
+
+## Backup protegido e recuperação
+
+Com GnuPG instalado, crie uma pasta de destino fora do disco da loja e importe a chave pública de recuperação no GnuPG do usuário responsável. Guarde a chave privada e sua senha em local independente. O comando abaixo copia os bancos de loja e estoque na mesma transação de leitura, verifica a integridade, remove as sessões da cópia e inclui a configuração fiscal existente. A recuperação do A1 exige o PFX original e sua senha.
+
+```bash
+./.venv/bin/python backup_loja.py --destino /mnt/backup-loja --destinatario IMPRESSAO_DIGITAL_COMPLETA
+```
+
+Para executar diariamente às 22h, use a linha abaixo no crontab do usuário da loja após ajustar os caminhos e testar a primeira cópia. Se usar configuração fiscal ou banco personalizados, informe também LOJA_FISCAL_CONFIG e --banco. O destino deve estar montado e acessível na hora programada.
+
+```cron
+0 22 * * * /home/kauan/projetoloja/.venv/bin/python /home/kauan/projetoloja/backup_loja.py --destino /mnt/backup-loja --destinatario IMPRESSAO_DIGITAL_COMPLETA
+```
+
+Para testar a restauração, decifre com `gpg --output backup.tar --decrypt arquivo.tar.gpg` e extraia o arquivo em uma pasta privada vazia. Confira uma venda e sua movimentação no catálogo copiado, além do histórico fiscal. Para recuperação da instalação, feche a loja e o bot e preserve os arquivos atuais antes de colocar as cópias em seus caminhos originais. O vínculo com o catálogo usa o caminho absoluto. Reenvie o certificado pelo painel Fiscal.
+
+A tabela local `security_audit` registra operações de usuários, configuração e emissão fiscal e entradas de estoque. A data é UTC. Uma operação com resultado `iniciada` exige conferir o registro correspondente antes de tentar novamente.

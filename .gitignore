@@ -5,3 +5,10 @@ __pycache__/
 /.venv/
 *.pfx
 *.p12
+*.certificado-a1
+*.certificado-a1.*
+*.key
+servidor.pem
+*.tar.gpg
+
+/dist/

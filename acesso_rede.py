@@ -1,7 +1,6 @@
 import hashlib
 import hmac
 import ipaddress
-import os
 import secrets
 import time
 from http.cookies import CookieError, SimpleCookie
@@ -22,46 +21,99 @@ def local_network(address):
 
 
 class LanAccess:
-    def __init__(self, interface, port, password_file):
+    def __init__(self, interface, port):
         self.interface = interface
-        self.url = f"http://{interface.ip}:{port}"
-        self.key = secrets.token_bytes(32)
-        try:
-            fd = os.open(password_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            pass
-        else:
-            with os.fdopen(fd, "w", encoding="utf-8") as file:
-                file.write(secrets.token_urlsafe(16) + "\n")
-        self.password = password_file.read_text(encoding="utf-8").strip()
-        if not self.password or len(self.password) > 128:
-            raise ValueError("O arquivo do código de acesso à rede está inválido.")
+        self.url = f"https://{interface.ip}:{port}"
 
     def allows(self, address):
         return ipaddress.IPv4Address(address) in self.interface.network
 
-    def checks_password(self, candidate):
-        return hmac.compare_digest(candidate.encode(), self.password.encode())
 
-    def session_cookie(self):
-        limit = str(int(time.time()) + DURATION)
-        value = limit + "." + self.signature(limit)
-        return f"{COOKIE}={value}; Max-Age={DURATION}; Path=/; HttpOnly; SameSite=Strict"
+SECTORS = ("faturamento", "fiscal", "comissoes")
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS accounts (
+    id INTEGER PRIMARY KEY, username TEXT UNIQUE COLLATE NOCASE NOT NULL,
+    salt BLOB NOT NULL, digest BLOB NOT NULL, admin INTEGER NOT NULL DEFAULT 0,
+    permissions TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS disabled_accounts (account_id INTEGER PRIMARY KEY REFERENCES accounts(id));
+CREATE TABLE IF NOT EXISTS login_delays (scope TEXT PRIMARY KEY, failures INTEGER NOT NULL, until INTEGER NOT NULL, touched INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS security_audit (id INTEGER PRIMARY KEY, occurred_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    actor TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, result TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS account_sessions (
+    token TEXT PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES accounts(id), expires INTEGER NOT NULL
+);
+"""
 
-    def signature(self, limit):
-        return hmac.new(self.key, limit.encode(), hashlib.sha256).hexdigest()
 
-    def authenticated(self, cookie_header):
-        cookies = SimpleCookie()
-        try:
-            cookies.load(cookie_header)
-            if COOKIE not in cookies:
-                return False
-            limit, signature = cookies[COOKIE].value.split(".", 1)
-            valid_limit = limit.isascii() and limit.isdigit() and len(limit) <= 12
-            return (
-                valid_limit and int(limit) > time.time()
-                and hmac.compare_digest(signature.encode(), self.signature(limit).encode())
-            )
-        except (CookieError, ValueError):
-            return False
+def password_digest(password, salt):
+    return hashlib.scrypt(password.encode(), salt=salt, n=16384, r=8, p=1)
+
+
+def create_account(db, username, password, admin=False):
+    salt = secrets.token_bytes(16)
+    db.execute("INSERT INTO accounts(username,salt,digest,admin) VALUES (?,?,?,?)",
+               (username, salt, password_digest(password, salt), admin))
+
+
+def token_key(header):
+    cookies = SimpleCookie()
+    try:
+        cookies.load(header)
+    except CookieError:
+        return ""
+    if COOKIE in cookies:
+        return hashlib.sha256(cookies[COOKIE].value.encode()).hexdigest()
+    return ""
+
+
+class LoginDelay(Exception):
+    pass
+
+
+def login_scopes(username, address):
+    return ("user:" + username.casefold(), "ip:" + address)
+
+
+def login(db, username, password, address="local"):
+    now = int(time.time())
+    scopes = login_scopes(username, address)
+    db.execute("DELETE FROM login_delays WHERE touched < ?", (now - 3600,))
+    if db.execute("SELECT 1 FROM login_delays WHERE scope IN (?,?) AND until>?", (*scopes, now)).fetchone():
+        raise LoginDelay()
+
+    row = db.execute("SELECT * FROM accounts WHERE username=? AND id NOT IN (SELECT account_id FROM disabled_accounts)", (username,)).fetchone()
+    digest = password_digest(password, row["salt"] if row else bytes(16))
+    if not row or not hmac.compare_digest(digest, row["digest"]):
+        for scope in scopes:
+            row_delay = db.execute("SELECT failures FROM login_delays WHERE scope=?", (scope,)).fetchone()
+            failures = min(14, row_delay[0] + 1 if row_delay else 1)
+            delay = min(300, 2 ** (failures - 5)) if failures >= 5 else 0
+            db.execute("INSERT OR REPLACE INTO login_delays VALUES (?,?,?,?)", (scope, failures, now + delay, now))
+        return None
+    db.execute("DELETE FROM login_delays WHERE scope=?", (scopes[0],))
+    token = secrets.token_urlsafe(32)
+    cookie = f"{COOKIE}={token}"
+    db.execute("DELETE FROM account_sessions WHERE expires<=?", (int(time.time()),))
+    db.execute("INSERT INTO account_sessions VALUES (?,?,?)",
+               (token_key(cookie), row["id"], int(time.time()) + DURATION))
+    return f"{cookie}; Max-Age={DURATION}; Path=/; HttpOnly; SameSite=Strict"
+
+
+def current_user(db, header):
+    row = db.execute("""SELECT a.username,a.admin,a.permissions FROM accounts a
+                        JOIN account_sessions s ON s.account_id=a.id WHERE token=? AND expires>? AND a.id NOT IN (SELECT account_id FROM disabled_accounts)""",
+                     (token_key(header), int(time.time()))).fetchone()
+    if row:
+        return {"username": row["username"], "admin": bool(row["admin"]),
+                "permissions": list(SECTORS) if row["admin"] else row["permissions"].split()}
+
+
+def sector(path):
+    if "/fiscal" in path or path == "/api/entradas" or path.startswith("/api/entradas/"):
+        return "fiscal"
+    if path.startswith(("/api/sellers", "/api/commission-", "/comissoes/")):
+        return "comissoes"
+    if (path.endswith("/charge") or path.startswith(("/api/billing", "/api/payables", "/api/employees", "/api/fixed-costs"))
+            or (path.startswith("/api/sales/") and path.endswith("/cancelar"))):
+        return "faturamento"

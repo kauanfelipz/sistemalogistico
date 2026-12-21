@@ -134,6 +134,40 @@ dialog::backdrop { background: #142e2b80; }
 .fiscal-codes, .fiscal-list { margin-top: 12px; }
 .fiscal-documents .actions { align-items: end; }
 .fiscal-file-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.fiscal-facts { margin: 14px 0 0; }
+.fiscal-history { margin-top: 16px; }
+.fiscal-history-filters { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr) auto; }
+#fiscal-transactions td:first-child { min-width: 160px; }
+#fiscal-transactions td:nth-child(3), #fiscal-transactions td:nth-child(4) { white-space: nowrap; }
+@media (max-width: 650px) {
+  .fiscal-history-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+.fiscal-expiring { background: #fff4da; color: #67420b; }
+#certificate-form fieldset { border: 0; min-inline-size: 0; margin: 0; padding: 0; }
+#certificate-file-help { display: block; margin-top: 5px; }
+#fiscal-setup-dialog { max-width: min(790px, calc(100vw - 24px)); }
+.fiscal-setup-section { border: 0; min-inline-size: 0; margin: 16px 0 0; padding: 0; }
+.fiscal-setup-section legend, .fiscal-setup-section summary { font-weight: 700; }
+.fiscal-panel.fiscal-setup-section { border-top: 1px solid var(--line); padding-top: 12px; }
+.fiscal-option { display: flex; gap: 8px; align-items: center; font-weight: 500; }
+.fiscal-option input { width: auto; min-height: 0; margin: 0; }
+.fiscal-row-group { margin-top: 16px; }
+.fiscal-row-group h3 { margin: 0; font-size: 1rem; }
+.fiscal-table-row { border-top: 1px solid var(--line); padding: 12px 0; }
+.fiscal-table-row button { margin-top: 9px; }
+.fiscal-total-rates legend { margin-bottom: 6px; }
+.incoming-list { margin-top: 16px; }
+.incoming-filters, .incoming-tools .billing-filters { grid-template-columns: minmax(0, 1fr) auto; align-items: end; }
+.incoming-key-search { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 9px; align-items: end; margin-top: 14px; }
+#incoming-dialog { max-width: min(800px, calc(100vw - 24px)); }
+.incoming-items-help { margin-top: 12px; }
+.incoming-line { border-top: 1px solid var(--line); padding-top: 12px; }
+.incoming-line legend { padding-right: 8px; }
+.incoming-line [data-incoming-remove] { margin-top: 8px; }
+@media (max-width: 420px) {
+  .incoming-filters, .incoming-tools .billing-filters { grid-template-columns: minmax(0, 1fr); }
+  .incoming-key-search { grid-template-columns: minmax(0, 1fr); }
+}
 .quote-bottom { display: grid; grid-template-columns: minmax(0, 1fr) minmax(205px, .43fr); align-items: start; gap: 16px; margin-top: 16px; }
 .quote-payment { background: #f5f9f7; border: 1px solid var(--line); border-radius: 12px; padding: 15px; }
 .quote-payment .fields { margin-top: 10px; }

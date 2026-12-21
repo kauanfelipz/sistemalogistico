@@ -9,13 +9,16 @@ from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 
+from plataforma_loja import pasta_dados
 from fiscal import FiscalError, NFE, NFSE, NFSE_KEY
 
 MUNICIPIO = "3143302"
 SOAP = "http://www.w3.org/2003/05/soap-envelope"
 WSDL = "http://www.portalfiscal.inf.br/nfe/wsdl/"
 ENV = {"homologacao": "2", "producao": "1"}
-FORMAS = {"Dinheiro": "01", "Cartão de crédito": "03", "Cartão de débito": "04", "Pix": "17", "Outro": "99"}
+NUMBER_LIMITS = {"65": (999, 999999999), "NFSe": (49999, 999999999999999)}
+HOMOLOGATION_START = "ibs_cbs_homologacao_desde"
+FORMAS = {"Dinheiro": "01", "Cartão de crédito": "03", "Cartão de débito": "04", "Outro": "99"}
 
 
 def required(data, name):
@@ -25,21 +28,68 @@ def required(data, name):
     return value
 
 
-def settings():
-    path = Path(os.getenv("LOJA_FISCAL_CONFIG") or Path(__file__).parent / "dados" / "fiscal.json")
+def settings_path():
+    return Path(os.getenv("LOJA_FISCAL_CONFIG") or pasta_dados() / "fiscal.json")
+
+
+def read_settings(path, *, allow_missing=False):
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        raise FiscalError("Configure os dados da loja e o certificado A1 em dados/fiscal.json (ou LOJA_FISCAL_CONFIG).", 503) from None
-    except (OSError, ValueError):
+        if allow_missing:
+            return {}
+        raise FiscalError("Abra Fiscal e cadastre o emitente em Configurar emissão.", 503) from None
+    except (OSError, ValueError, RecursionError):
         raise FiscalError("Não foi possível ler a configuração fiscal do servidor.", 503) from None
-    if not isinstance(data, dict) or data.get("ambiente") not in ENV:
-        raise FiscalError("Defina ambiente como homologacao ou producao no arquivo fiscal.")
+    if not isinstance(data, dict):
+        raise FiscalError("Não foi possível ler a configuração fiscal do servidor.", 503)
     return data
+
+
+def settings():
+    data = read_settings(settings_path())
+    environment = data.get("ambiente")
+    if not isinstance(environment, str) or environment not in ENV:
+        raise FiscalError("Defina o ambiente de emissão em Fiscal → Configurar emissão.")
+    return data
+
+
+def issuer_cnpj(cfg):
+    try:
+        from pynfsenacional.documentos import cnpj_valido
+    except ImportError:
+        raise FiscalError("Instale as dependências fiscais de requirements.txt no servidor.", 503) from None
+    issuer = cfg.get("emitente")
+    cnpj = issuer.get("cnpj") if isinstance(issuer, dict) else None
+    if not isinstance(cnpj, str) or not re.fullmatch(r"[A-Z0-9]{12}[0-9]{2}", cnpj) or not cnpj_valido(cnpj):
+        raise FiscalError("Informe um CNPJ válido no cadastro do emitente.")
+    return cnpj
+
+
+def model_configured(cfg, model):
+    section = cfg.get("nfce" if model == "65" else "nfse")
+    return isinstance(section, dict) and bool(section.get("serie") and section.get("primeiro_numero"))
 
 
 def money(cents):
     return f"{Decimal(cents) / 100:.2f}"
+
+
+def parse_homologation_start(value):
+    try:
+        start = date.fromisoformat(value)
+        if start.isoformat() == value:
+            return start
+    except (TypeError, ValueError):
+        pass
+    raise FiscalError("Confira a data de início dos testes com IBS/CBS em Fiscal → Configurar emissão.")
+
+
+def homologation_ibs_cbs(cfg, issued_on):
+    start = cfg.get(HOMOLOGATION_START)
+    if cfg["ambiente"] == "homologacao" and start:
+        return issued_on >= parse_homologation_start(start)
+    return None
 
 
 def service_amount(order):
@@ -54,8 +104,8 @@ def service_amount(order):
     return total
 
 
-def service_xml(cfg, order, form, series, number, timestamp):
-    from pynfsenacional.config import ClienteConfig, validar_retencao, validar_tomador
+def service_xml(cfg, credential, order, form, series, number, timestamp):
+    from pynfsenacional.config import ClienteConfig, LEIAUTE_NT009_SN, LEIAUTE_V102, validar_retencao, validar_tomador
     from pynfsenacional.dps import montar_dps
     from pynfsenacional.assinatura import assinar_dps
 
@@ -79,20 +129,31 @@ def service_xml(cfg, order, form, series, number, timestamp):
     codes = detail.get("fiscal_codes", {})
     conf = cfg["nfse"]
     ibs = {k: codes.get(v, "") for k, v in (("cIndOp","operation"), ("CST","ibs_cbs_cst"), ("cClassTrib","ibs_cbs_class"))}
-    rtc = competence.year >= 2027
+    test_ibs_cbs = homologation_ibs_cbs(cfg, timestamp.date())
+    rtc = competence.year >= 2027 if test_ibs_cbs is None else test_ibs_cbs
     layout = conf.get("leiaute", "20261208")
+    regime = required(conf, "regime")
+    activity = codes.get("sn_activity", "")
+    if test_ibs_cbs is False:
+        # O leiaute de teste do Simples exige campos que ainda não fazem parte desta etapa.
+        if layout == LEIAUTE_NT009_SN:
+            layout = LEIAUTE_V102
+        if isinstance(regime, dict):
+            regime = {key: field for key, field in regime.items() if key != "regApIBSCBSSN"}
+        activity = ""
+        ibs = {}
     if rtc and (not all(ibs.values()) or layout == "20261208"):
-        raise FiscalError("Para 2027, configure o leiaute do Simples vigente e complete cIndOp, CST e cClassTrib na OS.")
+        raise FiscalError("Para gerar NFS-e com IBS/CBS, configure o leiaute do Simples aplicável e complete cIndOp, CST e cClassTrib na OS.")
     service = {"codigo_municipio_prestacao": MUNICIPIO, "cTribNac": required(codes, "national_service"),
                "cTribMun": codes.get("municipal_service", ""), "cNBS": codes.get("nbs", ""),
-               "cAtvSN": codes.get("sn_activity", ""), "tributos": required(conf, "tributos"),
+               "cAtvSN": activity, "tributos": required(conf, "tributos"),
                "ibscbs": ibs if any(ibs.values()) or rtc else {}}
     payer = {"cpf_cnpj": detail["customer_doc"], "nome": order["customer"]} if detail.get("customer_doc") else None
     client = ClienteConfig.from_dict({
         "id": "loja", "nome_cliente": cfg["emitente"]["razao_social"], "ambiente": cfg["ambiente"],
-        "certificado": {"path": cfg["certificado"], "senha": ""}, "leiaute": layout,
+        "certificado": {"path": "", "senha": ""}, "leiaute": layout,
         "prestador": {"cnpj": cfg["emitente"]["cnpj"], "codigo_municipio": MUNICIPIO,
-                      "inscricao_municipal": conf.get("inscricao_municipal"), "regime": required(conf, "regime")},
+                      "inscricao_municipal": conf.get("inscricao_municipal"), "regime": regime},
         "servico": service})
     errors = client.validar() + validar_tomador(payer) + validar_retencao(client, payer)
     if errors:
@@ -100,13 +161,7 @@ def service_xml(cfg, order, form, series, number, timestamp):
     unsigned = montar_dps(client, numero=str(number), serie=str(series), descricao=description,
                           valor=money(value), tomador=payer, ambiente=cfg["ambiente"],
                           dh_emi=timestamp.isoformat(timespec="seconds"), d_comp=competence.isoformat())
-    return assinar_dps(unsigned, cert_pfx_path=cfg["certificado"], senha=password()).encode()
-
-
-def password():
-    if "LOJA_FISCAL_SENHA" not in os.environ:
-        raise FiscalError("Configure LOJA_FISCAL_SENHA no servidor para abrir o certificado A1.", 503)
-    return os.environ["LOJA_FISCAL_SENHA"]
+    return assinar_dps(unsigned, pkcs12_data=credential.pfx, senha=credential.password).encode()
 
 
 def access_key(cnpj, series, number, timestamp, code):
@@ -130,7 +185,45 @@ def fields(parent, **values):
             add(parent, name, value)
 
 
-def goods_xml(cfg, sale, form, series, number, timestamp):
+def goods_payment(info, sale, form):
+    from pynfsenacional.documentos import cnpj_valido
+
+    if sale["payment"] == "Pix":
+        pix_type = form.get("pix_type")
+        if pix_type not in ("static", "dynamic"):
+            raise FiscalError("Selecione Pix por chave/QR fixo ou Pix com QR gerado para a venda.")
+        method = "20" if pix_type == "static" else "17"
+    else:
+        method = FORMAS[sale["payment"]]
+    payment = add(add(info, "pag"), "detPag")
+    fields(payment, tPag=method, xPag=required(form, "payment_description") if method == "99" else None,
+           vPag=money(sale["total_cents"]))
+    if method not in ("03", "04", "17"):
+        return
+
+    integration = form.get("integration")
+    if integration not in ("1", "2"):
+        raise FiscalError("Informe se o pagamento foi integrado ou recebido em maquininha/aplicativo separado.")
+    acquirer, authorization, brand = (form.get(key, "") for key in ("acquirer", "authorization", "brand"))
+    if not all(isinstance(value, str) for value in (acquirer, authorization, brand)):
+        raise FiscalError("Informe os dados do comprovante de pagamento em texto.")
+    acquirer = re.sub(r"[.\s/-]", "", acquirer.upper())
+    authorization = authorization.strip()
+    brand = brand.strip() if method != "17" else ""
+    authorization_label = "ID EndToEnd do Pix (E2E)" if method == "17" else "código de autorização do cartão"
+    if integration == "1" and (not acquirer or not authorization):
+        raise FiscalError(f"Para pagamento integrado, informe o CNPJ da instituição de pagamento e o {authorization_label}.")
+    if acquirer and (not re.fullmatch(r"[A-Z0-9]{12}[0-9]{2}", acquirer) or not cnpj_valido(acquirer)):
+        raise FiscalError("Informe um CNPJ válido da instituição de pagamento.")
+    if (method == "17" and not authorization) or len(authorization) > 128:
+        raise FiscalError(f"Confira o {authorization_label} no comprovante do pagamento.")
+    if brand and not re.fullmatch(r"[0-9]{2}", brand):
+        raise FiscalError("Informe o código de dois dígitos da bandeira do cartão.")
+    fields(add(payment, "card"), tpIntegra=integration, CNPJ=acquirer or None,
+           tBand=brand or None, cAut=authorization or None)
+
+
+def goods_xml(cfg, credential, sale, form, series, number, timestamp):
     from erpbrasil.assinatura.assinatura import Assinatura
     from erpbrasil.assinatura.certificado import Certificado
     from lxml import etree
@@ -159,28 +252,41 @@ def goods_xml(cfg, sale, form, series, number, timestamp):
             raise FiscalError("O CPF do consumidor é inválido.")
         fields(add(info, "dest"), CPF=cpf, indIEDest=9)
     gross = discounts = total_ibs = total_cbs = 0
-    rtc = timestamp.date() >= date(2027, 3, 1) or conf.get("incluir_ibs_cbs") is True
+    issued_on = timestamp.date()
+    rtc = homologation_ibs_cbs(cfg, issued_on)
+    if rtc is None:
+        rtc = issued_on >= date(2027, 3, 1) or conf.get("incluir_ibs_cbs") is True
     for i, line in enumerate(sale["lines"], 1):
         codes = line["fiscal_codes"]
         sku = line["sku"]
-        profile = conf.get("produtos", {}).get(sku, {})
+        profile_sku = line.get("fiscal_profile_sku", sku)
+        profile = conf.get("produtos", {}).get(profile_sku, {})
         ncm, cfop, csosn = (required(codes, field) for field in ("ncm", "cfop", "icms_code"))
-        if not cfop.startswith("5") or csosn not in ("102", "103", "300", "400"):
-            raise FiscalError(f"{sku}: o emissor de balcão atende operações internas com CSOSN 102, 103, 300 ou 400.")
-        orig = required(profile, "origem")
-        gtin, unit = required(profile, "gtin"), required(profile, "unidade")
+        if not cfop.startswith("5") or csosn not in ("102", "103", "300", "400", "500"):
+            raise FiscalError(f"{sku}: a NFC-e de balcão exige CFOP interno e CSOSN 102, 103, 300, 400 ou 500.")
+        if (cfop == "5405") != (csosn == "500"):
+            raise FiscalError(f"{sku}: para revenda de balcão com ICMS-ST já recolhido, informe CFOP 5.405 e CSOSN 500 juntos.")
+        profile_fields = {"origem": "Origem", "gtin": "GTIN", "unidade": "Unidade"}
+        if csosn == "500":
+            profile_fields["cest"] = "CEST"
+        missing = [label for key, label in profile_fields.items() if profile.get(key) in (None, "")]
+        if missing:
+            raise FiscalError(f"{profile_sku}: preencha {', '.join(missing)} em Fiscal → Configurar emissão → NFC-e de vendas.")
+        if not codes.get("sn_activity"):
+            raise FiscalError(f"{sku}: preencha a atividade do Simples Nacional (cAtivSN) em Produtos → Dados fiscais.")
         det = add(info, "det")
         det.set("nItem", str(i))
         line_gross = line["quantity"] * line["price_cents"]
         discount = line["discount_cents"]
         net = line_gross - discount
         name = "NOTA FISCAL EMITIDA EM AMBIENTE DE HOMOLOGACAO - SEM VALOR FISCAL" if env == "2" and i == 1 else line["name"]
-        fields(add(det, "prod"), cProd=sku, cEAN=gtin, xProd=name, NCM=ncm, CEST=profile.get("cest"),
-               CFOP=cfop, uCom=unit, qCom=line["quantity"], vUnCom=money(line["price_cents"]), vProd=money(line_gross),
-               cEANTrib=gtin, uTrib=unit, qTrib=line["quantity"], vUnTrib=money(line["price_cents"]),
-               vDesc=money(discount) if discount else None, indTot=1, cAtivSN=required(codes, "sn_activity"))
+        fields(add(det, "prod"), cProd=sku, cEAN=profile["gtin"], xProd=name, NCM=ncm, CEST=profile.get("cest"),
+               CFOP=cfop, uCom=profile["unidade"], qCom=line["quantity"], vUnCom=money(line["price_cents"]), vProd=money(line_gross),
+               cEANTrib=profile["gtin"], uTrib=profile["unidade"], qTrib=line["quantity"], vUnTrib=money(line["price_cents"]),
+               vDesc=money(discount) if discount else None, indTot=1, cAtivSN=codes["sn_activity"])
         tax = add(det, "imposto")
-        fields(add(add(tax, "ICMS"), "ICMSSN102"), orig=orig, CSOSN=csosn)
+        icms_group = "ICMSSN500" if csosn == "500" else "ICMSSN102"
+        fields(add(add(tax, "ICMS"), icms_group), orig=profile["origem"], CSOSN=csosn)
         if rtc:
             if conf.get("regime_ibs_cbs") != "DAS":
                 raise FiscalError("A NFC-e desta versão cobre o IBS/CBS recolhido no DAS (CRT 1).")
@@ -211,18 +317,13 @@ def goods_xml(cfg, sale, form, series, number, timestamp):
         fields(add(t, "gTribSN"), vIBSSN=money(total_ibs), vCBSSN=money(total_cbs))
         add(total, "vNFTot", money(gross-discounts))
     fields(add(info, "transp"), modFrete=9)
-    method = FORMAS[sale["payment"]]
-    payment = add(add(info, "pag"), "detPag")
-    fields(payment, tPag=method, xPag=required(form, "payment_description") if method == "99" else None,
-           vPag=money(sale["total_cents"]))
-    if method in ("03", "04", "17"):
-        fields(add(payment, "card"), tpIntegra=required(form, "integration"),
-               CNPJ=form.get("acquirer") or None, tBand=form.get("brand") or None, cAut=form.get("authorization") or None)
+    goods_payment(info, sale, form)
     qr = add(root, "infNFeSupl")
     portal = "https://portalsped.fazenda.mg.gov.br/portalnfce"
     fields(qr, qrCode=f"{portal}/sistema/qrcode.xhtml?p={key}|3|{env}",
            urlChave=portal if env == "1" else "https://hportalsped.fazenda.mg.gov.br/portalnfce")
-    return Assinatura(Certificado(cfg["certificado"], password())).assina_xml2(root, "NFe" + key).encode()
+    cert = Certificado(base64.b64encode(credential.pfx), credential.password)
+    return Assinatura(cert).assina_xml2(root, "NFe" + key).encode()
 
 
 def xml_root(data):
@@ -230,7 +331,7 @@ def xml_root(data):
     return etree.fromstring(data, parser=etree.XMLParser(resolve_entities=False, load_dtd=False, no_network=True))
 
 
-def send(cfg, model, signed, consult):
+def send(cfg, credential, model, signed, consult):
     """Consulta e reenvio usam o mesmo XML assinado e a mesma identidade fiscal."""
     from lxml import etree
     from pynfsenacional.sefin import ENDPOINTS_V102
@@ -241,7 +342,7 @@ def send(cfg, model, signed, consult):
     root = xml_root(signed)
     identity = root[0].get("Id")
     with requests.Session() as session:
-        session.mount("https://", Pkcs12Adapter(pkcs12_filename=cfg["certificado"], pkcs12_password=password()))
+        session.mount("https://", Pkcs12Adapter(pkcs12_data=credential.pfx, pkcs12_password=credential.password))
         session.verify = cfg.get("ca_bundle") or True
         if not isinstance(session.verify, (str, bool)) or session.verify is False:
             raise FiscalError("Confira o caminho do arquivo de autoridades certificadoras.")

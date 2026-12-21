@@ -84,14 +84,20 @@ class FiscalTreeBuilder(ElementTree.TreeBuilder):
         raise FiscalError("Envie um XML fiscal sem declaração DOCTYPE.")
 
 
-def parse_document(xml):
+def xml_tree(xml):
     try:
-        root = ElementTree.fromstring(xml, parser=ElementTree.XMLParser(target=FiscalTreeBuilder()))
+        return ElementTree.fromstring(xml, parser=ElementTree.XMLParser(target=FiscalTreeBuilder()))
     except FiscalError:
         raise
     except (ElementTree.ParseError, LookupError, ValueError) as error:
         raise FiscalError("O arquivo não contém um XML fiscal válido.") from error
 
+
+def parse_document(xml):
+    return document_metadata(xml_tree(xml))
+
+
+def document_metadata(root):
     if root.tag == NFE + "nfeProc":
         info = root.find(f"{NFE}NFe/{NFE}infNFe")
         prot = root.find(f"{NFE}protNFe/{NFE}infProt")

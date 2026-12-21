@@ -142,8 +142,11 @@ def report(db, month):
         LEFT JOIN commission_entries e ON e.sale_id = l.sale_id AND e.product_id = l.product_id
             AND e.voided_at IS NULL
         WHERE substr(v.sold_at, 1, 7) = ?
+            AND NOT EXISTS (SELECT 1 FROM sale_cancellations c WHERE c.sale_id=v.id)
         GROUP BY l.product_id, l.name ORDER BY sales_cents DESC, l.name, l.product_id
     """, (month,))]
+    for product in products:
+        product["after_commission_cents"] = product["sales_cents"] - product["commission_cents"]
     commission_paid = db.execute("""
         SELECT COALESCE(-SUM(amount_cents), 0) FROM commission_entries
         WHERE rate IS NULL AND is_reimbursement = 0 AND voided_at IS NULL AND substr(recorded_at, 1, 7) = ?

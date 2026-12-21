@@ -4,6 +4,9 @@ import json
 import os
 import re
 import sqlite3
+import ssl
+import secrets
+import sys
 from contextlib import contextmanager
 from datetime import date, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,11 +14,16 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
+import acesso_rede as access
+import certificado_fiscal
 import comissoes
+import configuracao_fiscal
+import entradas_fiscais as entradas
 import faturamento
 import fiscal
+import historico_fiscal
 import emissao_fiscal as emissao
-import fcntl
+from plataforma_loja import pasta_dados
 from acesso_rede import COOKIE, LanAccess, local_network
 from assistente_os import DraftError, gemini_config, generate_draft
 from armazenamento_loja import (
@@ -97,6 +105,10 @@ CREATE TABLE IF NOT EXISTS sales (
     total_cents INTEGER NOT NULL CHECK (total_cents >= 0),
     discount_cents INTEGER NOT NULL DEFAULT 0 CHECK (discount_cents >= 0)
 );
+CREATE TABLE IF NOT EXISTS sale_cancellations (
+    sale_id INTEGER PRIMARY KEY REFERENCES sales(id),
+    cancelled_at TEXT NOT NULL, cancelled_by TEXT NOT NULL, reason TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS sale_lines (
     sale_id INTEGER NOT NULL REFERENCES sales(id),
     product_id INTEGER NOT NULL REFERENCES products(id),
@@ -108,7 +120,7 @@ CREATE TABLE IF NOT EXISTS sale_lines (
     discount_cents INTEGER NOT NULL DEFAULT 0 CHECK (discount_cents BETWEEN 0 AND quantity * price_cents),
     PRIMARY KEY (sale_id, product_id)
 );
-""" + comissoes.SCHEMA + faturamento.SCHEMA + fiscal.SCHEMA
+""" + comissoes.SCHEMA + faturamento.SCHEMA + fiscal.SCHEMA + entradas.SCHEMA
 
 ORDER_FIELDS = (
     "id, customer, phone, equipment, received_on, condition_notes, work_needed, stage, revision"
@@ -494,25 +506,77 @@ def migrate_sale_discounts(db):
 def sale(db, sale_id):
     result = one(
         db, f"""SELECT v.id, v.sold_at, v.payment, v.total_cents, v.discount_cents, attribution.seller,
-                    COALESCE(attribution.commission_cents, 0) AS commission_cents
+                    COALESCE(attribution.commission_cents, 0) AS commission_cents,
+                    c.cancelled_at, c.cancelled_by, c.reason AS cancel_reason
                 FROM sales v LEFT JOIN ({comissoes.SALES_ATTRIBUTION}) attribution
-                    ON attribution.sale_id = v.id WHERE v.id = ?""",
+                    ON attribution.sale_id = v.id
+                LEFT JOIN sale_cancellations c ON c.sale_id = v.id WHERE v.id = ?""",
         (sale_id,), "Venda não encontrada.",
     )
+    result["fiscal_documents"] = fiscal.documents(db, "sales", sale_id)
+    result["emission"] = ({"state": "cancelada", "message": "Venda cancelada. A emissão está desabilitada."}
+                          if result["cancelled_at"] else fiscal_status(db, "65", sale_id))
+    emission = result["emission"]
+    environment = emission.get("environment")
+    linked = any(doc["environment"] == environment for doc in result["fiscal_documents"])
+    if linked and emission["state"] != "autorizada":
+        emission.update(state="vinculada", message="Já existe um XML vinculado à venda neste ambiente.")
+    result["uses_current_fiscal_codes"] = emission["state"] in ("nova", "rejeitada", "configurar")
     result["lines"] = rows(
-        db, """SELECT l.sku, l.name, l.quantity, l.price_cents, l.catalog_price_cents,
-                    l.discount_cents, l.cost_cents, l.fiscal_codes, e.rate,
+        db, """SELECT l.product_id, l.sku, l.name, l.quantity, l.price_cents, l.catalog_price_cents,
+                    l.discount_cents, l.cost_cents,
+                    CASE WHEN ? THEN COALESCE(p.fiscal_codes, l.fiscal_codes) ELSE l.fiscal_codes END AS fiscal_codes, e.rate,
                     e.amount_cents AS commission_cents, e.voided_at
-                FROM sale_lines l LEFT JOIN commission_entries e
+                FROM sale_lines l LEFT JOIN products p ON p.id=l.product_id
+                LEFT JOIN commission_entries e
                     ON e.sale_id = l.sale_id AND e.product_id = l.product_id
                 WHERE l.sale_id = ? ORDER BY l.name""",
-        (sale_id,),
+        (result["uses_current_fiscal_codes"], sale_id),
     )
     for line in result["lines"]:
         line["fiscal_codes"] = json.loads(line["fiscal_codes"])
-    result["fiscal_documents"] = fiscal.documents(db, "sales", sale_id)
-    result["emission"] = fiscal_status(db, "65", sale_id)
     return result
+
+
+def cancel_sale(db, sale_id, data, username):
+    record = sale(db, sale_id)
+    if record["cancelled_at"]:
+        return record
+    reason = string(data, "reason", "o motivo do cancelamento", 200, required=True)
+    fiscal_blocked = db.execute("""
+        SELECT 1 FROM fiscal_documents WHERE sale_id=? AND environment='1'
+        UNION ALL
+        SELECT 1 FROM fiscal_issues WHERE origin_id=? AND model='65' AND environment='1'
+            AND state IN ('pendente', 'autorizada')
+    """, (sale_id, sale_id)).fetchone()
+    if fiscal_blocked:
+        raise Problem("Esta venda tem nota de produção vinculada ou envio em andamento. Confira a situação no Fiscal.", 409)
+    if db.execute("""
+        SELECT 1 FROM commission_entries e JOIN commission_periods p ON p.seller_id=e.seller_id
+        WHERE e.sale_id=? AND e.voided_at IS NULL AND p.reopened_at IS NULL
+            AND e.id > p.first_after_id AND e.id <= p.last_entry_id
+    """, (sale_id,)).fetchone():
+        raise Problem("A comissão desta venda pertence a um período fechado. Confira o período no extrato antes de cancelar.", 409)
+
+    stock_lines = db.execute("""
+        SELECT l.name, l.quantity, p.bot_product_id FROM sale_lines l
+        JOIN products p ON p.id=l.product_id WHERE l.sale_id=?
+    """, (sale_id,))
+    for line in stock_lines:
+        updated = db.execute("""
+            UPDATE catalog.produtos SET estoque=estoque+? WHERE id=? AND estoque+?<=999999999
+        """, (line["quantity"], line["bot_product_id"], line["quantity"]))
+        if not updated.rowcount:
+            raise Problem(f"Não foi possível devolver {line['name']} ao estoque. Confira o cadastro e o saldo do produto.", 409)
+
+    timestamp = now().isoformat(timespec="seconds")
+    db.execute("INSERT INTO sale_cancellations VALUES (?,?,?,?)", (sale_id, timestamp, username, reason))
+    db.execute("""
+        UPDATE commission_entries SET voided_at=?, void_reason=? WHERE sale_id=? AND voided_at IS NULL
+    """, (timestamp, f"Cancelamento da venda {sale_id}", sale_id))
+    db.execute("INSERT INTO security_audit(actor,action,target,result) VALUES (?,?,?,?)",
+               (username, "Cancelar venda", str(sale_id), "concluída"))
+    return sale(db, sale_id)
 
 
 def register_sale(db, data):
@@ -885,6 +949,51 @@ def update_fixed_cost(db, cost_id, data):
     return {"id": cost_id}
 
 
+def add_account(db, username, password, admin=False):
+    if not isinstance(username, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,48}", username):
+        raise Problem("Use até 48 letras sem acento, números, ponto, hífen ou sublinhado no usuário.")
+    if not isinstance(password, str) or not 8 <= len(password) <= 128:
+        raise Problem("Use uma senha de 8 a 128 caracteres.")
+    try:
+        access.create_account(db, username, password, admin)
+    except sqlite3.IntegrityError:
+        raise Problem("Este usuário já existe.", 409) from None
+
+
+def manage_accounts(db, method, data):
+    if method == "POST":
+        add_account(db, data.get("username"), data.get("password"))
+    elif method == "PUT" and "action" in data:
+        identifier = integer(data, "id", "O usuário", 1)
+        one(db, "SELECT id FROM accounts WHERE id=? AND admin=0", (identifier,), "Usuário básico não encontrado.")
+        action = data["action"]
+        if action == "disable":
+            db.execute("INSERT OR IGNORE INTO disabled_accounts VALUES (?)", (identifier,))
+        elif action == "enable":
+            db.execute("DELETE FROM disabled_accounts WHERE account_id=?", (identifier,))
+        elif action == "password":
+            password = data.get("password")
+            if not isinstance(password, str) or not 8 <= len(password) <= 128:
+                raise Problem("Informe uma senha entre 8 e 128 caracteres.")
+            salt = secrets.token_bytes(16)
+            db.execute("UPDATE accounts SET salt=?,digest=? WHERE id=?",
+                       (salt, access.password_digest(password, salt), identifier))
+        elif action != "logout":
+            raise Problem("Ação de conta inválida.")
+        db.execute("DELETE FROM account_sessions WHERE account_id=?", (identifier,))
+    elif method == "PUT":
+        permissions = data.get("permissions")
+        if not isinstance(permissions, list) or any(p not in access.SECTORS for p in permissions):
+            raise Problem("Permissões inválidas.")
+        identifier = integer(data, "id", "O usuário", 1)
+        if not db.execute("UPDATE accounts SET permissions=? WHERE id=? AND admin=0",
+                          (" ".join(permissions), identifier)).rowcount:
+            raise Problem("Usuário básico não encontrado.", 404)
+    elif method != "GET":
+        raise Problem("Método inválido.", 405)
+    return rows(db, "SELECT id,username,permissions,id IN (SELECT account_id FROM disabled_accounts) AS disabled FROM accounts WHERE admin=0 ORDER BY username")
+
+
 def dispatch(db, method, path, query, data):
     if method == "GET":
         if path == "/api/config":
@@ -917,10 +1026,39 @@ def dispatch(db, method, path, query, data):
             return items
         if path == "/api/sales":
             return rows(
-                db, f"""SELECT v.id, v.sold_at, v.payment, v.total_cents, attribution.seller
+                db, f"""SELECT v.id, v.sold_at, v.payment, v.total_cents, attribution.seller, c.cancelled_at
                         FROM sales v LEFT JOIN ({comissoes.SALES_ATTRIBUTION}) attribution
-                            ON attribution.sale_id = v.id ORDER BY v.id DESC""",
+                            ON attribution.sale_id = v.id
+                        LEFT JOIN sale_cancellations c ON c.sale_id=v.id ORDER BY v.id DESC""",
             )
+        if path == "/api/fiscal/transacoes":
+            month = query.get("month", [""])[0]
+            if month:
+                finance_date(month, "o mês do histórico fiscal", month=True)
+            model = choice({"model": query.get("model", [""])[0]}, "model", "o tipo de nota", ("", "65", "NFSe"))
+            search = query.get("q", [""])[0].strip()[:150]
+            page = query.get("page", ["1"])[0]
+            if not re.fullmatch(r"[1-9][0-9]{0,5}", page):
+                raise Problem("Informe uma página válida para o histórico fiscal.")
+            return historico_fiscal.transactions(db, month, model, search, int(page))
+        if path == "/api/entradas":
+            search = query.get("q", [""])[0].strip()[:150].casefold()
+            return entradas.list_entries(db, supplier_destination(), search)
+        note = re.fullmatch(r"/api/entradas/notas/([1-9][0-9]{0,14})", path)
+        if note:
+            result = entradas.note_detail(db, supplier_destination(required=True), int(note[1]))
+            result["has_xml"] = result.pop("xml") is not None
+            result["items"] = json.loads(result["items"]) if result["items"] else []
+            return result
+        receipt = re.fullmatch(r"/api/entradas/recebimentos/([1-9][0-9]{0,14})", path)
+        if receipt:
+            identifier = int(receipt[1])
+            result = one(db, """SELECT id,access_key,supplier,received_on FROM stock_receipts
+                                  WHERE id=? AND (destination IS NULL OR destination=?)""",
+                         (identifier, supplier_destination()), "Entrada de estoque não encontrada.")
+            result["items"] = rows(db, """SELECT name,quantity,cost_cents FROM stock_receipt_items
+                                            WHERE receipt_id=? ORDER BY line""", (identifier,))
+            return result
         if path == "/api/sales-quotes":
             return rows(db, "SELECT id, issued_on, customer, total_cents FROM sales_quotes ORDER BY id DESC")
         if path == "/api/sellers":
@@ -943,7 +1081,7 @@ def dispatch(db, method, path, query, data):
             "/api/commission-settlements": close_commission_period,
             "/api/commission-reimbursements": register_commission_reimbursement,
             "/api/employees": save_employee, "/api/payables": save_payable,
-            "/api/sales-quotes": save_sales_quote,
+            "/api/sales-quotes": save_sales_quote, "/api/entradas/receber": register_stock_receipt,
         }
         if path in actions:
             return actions[path](db, data)
@@ -991,20 +1129,64 @@ def dispatch(db, method, path, query, data):
     raise Problem("Página não encontrada.", 404)
 
 
-def issue_note(database, origin, identifier, action, data):
-    model = "65" if origin == "sales" else "NFSe"
-    cfg = emissao.settings()
-    env = emissao.ENV[cfg["ambiente"]]
-    if data.get("environment") != env:
-        raise Problem("O ambiente fiscal mudou. Recarregue a página antes de emitir.", 409)
+def fiscal_configuration(database, local, upload=None, *, can_edit=False):
+    result = {"environment": None, "issuer": {}, "local": local, "can_upload": False, "can_edit": can_edit}
+    try:
+        cfg = emissao.settings()
+        result["environment"] = cfg["ambiente"]
+        issuer = cfg.get("emitente")
+        if isinstance(issuer, dict):
+            result["issuer"] = {field: issuer[field] for field in ("cnpj", "razao_social")
+                                if isinstance(issuer.get(field), str)}
+        cnpj = emissao.issuer_cnpj(cfg)
+    except fiscal.FiscalError as error:
+        if upload is not None:
+            raise
+        return {**result, "certificate": {"state": "indisponivel", "message": str(error)}}
+
+    result["can_upload"] = local
+    if upload is not None:
+        credential = certificado_fiscal.uploaded_credential(upload)
+        info = certificado_fiscal.inspect(credential, cnpj)
+        certificado_fiscal.ensure_valid(info)
+        certificado_fiscal.save(database, credential)
+    else:
+        try:
+            credential = certificado_fiscal.load(database, cfg)
+            info = certificado_fiscal.inspect(credential, cnpj)
+        except fiscal.FiscalError as error:
+            info = {"state": "indisponivel", "message": str(error)}
+    return {**result, "certificate": info}
+
+
+@contextmanager
+def fiscal_lock(database):
     # O lock vale entre processos que compartilham o banco e é liberado também após uma queda.
     with open(str(database) + ".fiscal.lock", "a+b") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise Problem("Outra emissão ou consulta está em andamento. Tente novamente.", 409) from None
+            if os.name == "nt":
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, PermissionError):
+            raise Problem("Há outra operação fiscal em andamento. Tente novamente.", 409) from None
+        yield
+
+
+def issue_note(database, origin, identifier, action, data, *, catalog=None):
+    model = "65" if origin == "sales" else "NFSe"
+    with fiscal_lock(database):
+        cfg = emissao.settings()
+        env = emissao.ENV[cfg["ambiente"]]
+        if data.get("environment") != env:
+            raise Problem("O ambiente fiscal mudou. Recarregue a página antes de emitir.", 409)
         with connect(database, write=True) as db:
             record = (sale if origin == "sales" else order)(db, identifier)
+            if record.get("cancelled_at"):
+                raise Problem("A venda está cancelada. A emissão está desabilitada.", 409)
             existing = db.execute("""SELECT * FROM fiscal_issues WHERE model=? AND environment=? AND origin_id=?""",
                                   (model, env, identifier)).fetchone()
             if existing and existing["state"] == "autorizada":
@@ -1017,17 +1199,16 @@ def issue_note(database, origin, identifier, action, data):
             if existing and action == "emitir" and existing["state"] == "pendente":
                 action = "consultar"
             try:
-                from pynfsenacional.documentos import cnpj_valido
-                issuer = cfg["emitente"]["cnpj"]
-                if not cnpj_valido(issuer) or not re.fullmatch(r"[A-Z0-9]{12}[0-9]{2}", issuer):
-                    raise Problem("Configure o CNPJ do emitente sem pontuação.")
+                issuer = emissao.issuer_cnpj(cfg)
                 if existing and issuer != existing["issuer"]:
                     raise Problem("O CNPJ configurado é diferente do CNPJ do envio original.")
+                credential = certificado_fiscal.load(database, cfg)
+                certificado_fiscal.ensure_valid(certificado_fiscal.inspect(credential, issuer))
                 if not existing or (action == "emitir" and existing["state"] == "rejeitada"):
-                    section = cfg["nfce" if model == "65" else "nfse"]
+                    section = cfg.get("nfce" if model == "65" else "nfse", {})
                     series = existing["series"] if existing else int(emissao.required(section, "serie"))
                     first = int(emissao.required(section, "primeiro_numero"))
-                    max_series, max_number = (999, 999999999) if model == "65" else (49999, 999999999999999)
+                    max_series, max_number = emissao.NUMBER_LIMITS[model]
                     if not 1 <= series <= max_series or not 1 <= first <= max_number:
                         raise Problem("Confira a série e o primeiro número na configuração fiscal.")
                     last = db.execute("SELECT MAX(number) FROM fiscal_issues WHERE model=? AND environment=? AND issuer=? AND series=?",
@@ -1035,8 +1216,17 @@ def issue_note(database, origin, identifier, action, data):
                     number = existing["number"] if existing else max(first, last + 1)
                     if number > max_number:
                         raise Problem("A numeração desta série foi esgotada.")
+                    if origin == "sales" and catalog is not None:
+                        attach_catalog(db, catalog)
+                        profile_skus = dict(db.execute("""
+                            SELECT l.product_id, COALESCE(NULLIF(c.loja_sku, ''), '#' || c.id)
+                            FROM sale_lines l JOIN products p ON p.id=l.product_id
+                            JOIN catalog.produtos c ON c.id=p.bot_product_id WHERE l.sale_id=?
+                        """, (identifier,)))
+                        for line in record["lines"]:
+                            line["fiscal_profile_sku"] = profile_skus.get(line["product_id"], line["sku"])
                     builder = emissao.goods_xml if model == "65" else emissao.service_xml
-                    signed = builder(cfg, record, data, series, number, now())
+                    signed = builder(cfg, credential, record, data, series, number, now())
                     db.execute("""INSERT INTO fiscal_issues(model,environment,issuer,series,number,origin_id,signed,state,message)
                                   VALUES(?,?,?,?,?,?,?,'pendente','Envio iniciado. Consulte o resultado.')
                                   ON CONFLICT(model,environment,origin_id) DO UPDATE SET signed=excluded.signed,
@@ -1060,7 +1250,7 @@ def issue_note(database, origin, identifier, action, data):
                 raise
         # A identidade e os bytes assinados já estão gravados. Nenhum lock de escrita do SQLite durante a rede.
         try:
-            state, message, xml = emissao.send(cfg, model, signed, action == "consultar")
+            state, message, xml = emissao.send(cfg, credential, model, signed, action == "consultar")
             if xml is not None:
                 parsed = fiscal.parse_document(xml)
                 if parsed["model"] != model or parsed["environment"] != env:
@@ -1082,12 +1272,184 @@ def issue_note(database, origin, identifier, action, data):
 
 def fiscal_status(db, model, identifier):
     try:
-        env = emissao.ENV[emissao.settings()["ambiente"]]
+        cfg = emissao.settings()
+        env = emissao.ENV[cfg["ambiente"]]
     except fiscal.FiscalError as error:
         return {"message": str(error), "state": "configurar"}
     row = db.execute("SELECT state,message FROM fiscal_issues WHERE model=? AND origin_id=? AND environment=?",
                      (model, identifier, env)).fetchone()
+    if row is None and not emissao.model_configured(cfg, model):
+        return {"environment": env, "state": "configurar",
+                "message": "Cadastre a série e o primeiro número deste tipo de nota em Fiscal → Configurar emissão."}
     return {"environment": env, **(dict(row) if row else {"state": "nova", "message": ""})}
+
+
+def supplier_destination(*, required=False):
+    try:
+        return emissao.issuer_cnpj(emissao.settings())
+    except fiscal.FiscalError:
+        if required:
+            raise
+        return None
+
+
+def sync_supplier_notes(database, access_key=None):
+    with fiscal_lock(database):
+        cfg = emissao.settings()
+        destination = emissao.issuer_cnpj(cfg)
+        with connect(database) as db:
+            state = db.execute("SELECT last_nsu,retry_at FROM supplier_sync WHERE destination=?", (destination,)).fetchone()
+        if state and state["retry_at"] > now().timestamp():
+            resume = datetime.fromtimestamp(state["retry_at"], TZ).strftime("%d/%m às %H:%M")
+            raise Problem(f"A próxima consulta à SEFAZ estará disponível em {resume}.", 429)
+        cursor = state["last_nsu"] if state else 0
+        credential = certificado_fiscal.load(database, cfg)
+        certificado_fiscal.ensure_valid(certificado_fiscal.inspect(credential, destination))
+        total = unreadable = 0
+        found_note = None
+        for _ in range(1 if access_key else 3):
+            checked_at = int(now().timestamp())
+            with connect(database, write=True) as db:
+                if access_key:
+                    reserve_supplier_key_query(db, destination, checked_at)
+                # Uma queda após o envio pode deixar o avanço da consulta indeterminado.
+                db.execute("""INSERT INTO supplier_sync(destination,last_nsu,retry_at) VALUES (?,?,?)
+                              ON CONFLICT(destination) DO UPDATE SET retry_at=excluded.retry_at""",
+                           (destination, cursor, checked_at + 60))
+            try:
+                result = entradas.request_batch(cfg, credential, destination, cursor, access_key=access_key)
+            except fiscal.FiscalError as error:
+                with connect(database, write=True) as db:
+                    save_supplier_query_result(db, destination, str(error), failed=True)
+                raise
+            cursor = result.cursor
+            total += result.documents
+            unreadable += result.unreadable
+            retry_at = int(now().timestamp()) + entradas.WAIT_SECONDS + 1 if result.wait else 0
+            failed = result.status not in ("137", "138")
+            message = supplier_query_message(result, access_key, total, unreadable, failed)
+            with connect(database, write=True) as db:
+                for note in result.notes:
+                    identifier = entradas.save_note(db, note, from_sefaz=True)
+                    if access_key:
+                        found_note = identifier
+                for key, state in result.blocks.items():
+                    entradas.block_note(db, destination, key, state)
+                db.execute("UPDATE supplier_sync SET last_nsu=?,retry_at=? WHERE destination=?", (cursor, retry_at, destination))
+                save_supplier_query_result(db, destination, message, failed=failed)
+            if access_key or result.wait or result.notes or failed:
+                break
+        return {"message": message, "failed": failed, "note_id": found_note}
+
+
+def reserve_supplier_key_query(db, destination, checked_at):
+    db.execute("DELETE FROM supplier_key_queries WHERE destination=? AND queried_at<=?",
+               (destination, checked_at - entradas.WAIT_SECONDS))
+    count, first = db.execute("SELECT COUNT(*),MIN(queried_at) FROM supplier_key_queries WHERE destination=?",
+                              (destination,)).fetchone()
+    if count >= entradas.KEY_QUERIES_PER_HOUR:
+        resume = datetime.fromtimestamp(first + entradas.WAIT_SECONDS, TZ).strftime("%d/%m às %H:%M")
+        raise Problem(f"Limite de consultas por chave atingido. Tente novamente em {resume}.", 429)
+    db.execute("INSERT INTO supplier_key_queries(destination,queried_at) VALUES (?,?)", (destination, checked_at))
+
+
+def save_supplier_query_result(db, destination, message, *, failed):
+    db.execute("""INSERT INTO supplier_query_result(destination,checked_at,message,failed) VALUES (?,?,?,?)
+                  ON CONFLICT(destination) DO UPDATE SET checked_at=excluded.checked_at,
+                      message=excluded.message,failed=excluded.failed""",
+               (destination, int(now().timestamp()), message, failed))
+
+
+def supplier_query_message(result, access_key, total, unreadable, failed):
+    prefix = f"SEFAZ {result.status}. "
+    if failed:
+        return prefix + result.message
+    full = sum(note["xml"] is not None for note in result.notes)
+    if access_key and result.status == "137":
+        return prefix + "Nenhuma NF-e ficou disponível para essa chave e o CNPJ consultado."
+    if access_key and not full and result.notes:
+        return prefix + "A NF-e apareceu como resumo. Importe o XML completo para conferir os produtos."
+    summaries = len(result.notes) - full
+    others = total - len(result.notes) - unreadable
+    message = prefix + f"NF-e completas: {full}. Resumos: {summaries}."
+    if others:
+        message += f" Eventos ou documentos fora das compras: {others}."
+    if unreadable:
+        message += f" Arquivos que não puderam ser lidos: {unreadable}."
+    if result.wait:
+        message += " A distribuição atingiu o último lote disponível. Aguarde o horário indicado."
+    elif not access_key:
+        message += " Ainda há lotes disponíveis para a próxima consulta."
+    return message
+
+
+def register_stock_receipt(db, data):
+    request_key = string(data, "request_key", "a chave da entrada", 80, required=True)
+    existing = db.execute("SELECT id FROM stock_receipts WHERE request_key=?", (request_key,)).fetchone()
+    if existing:
+        return {"id": existing["id"]}
+    note_id = data.get("note_id")
+    destination = supplier_destination(required=note_id is not None)
+    note = None
+    if note_id is not None:
+        note = entradas.note_detail(db, destination, integer(data, "note_id", "A NF-e", 1, 2**53 - 1))
+        if note["fiscal_state"] != "disponivel" or note["xml"] is None:
+            raise Problem("A entrada exige uma NF-e autorizada com XML completo.", 409)
+        if not note["verified"]:
+            raise Problem("Consulte a chave para confirmar o XML completo na SEFAZ antes da entrada.", 409)
+        key, supplier = note["access_key"], note["supplier"]
+    else:
+        key = string(data, "access_key", "A chave da NF-e", 44).upper() or None
+        if key and not entradas.key_model_55(key):
+            raise Problem("Informe a chave de acesso de uma NF-e modelo 55.")
+        supplier = string(data, "supplier", "o fornecedor", 120, required=True)
+    if key:
+        if db.execute("SELECT 1 FROM stock_receipts WHERE access_key=?", (key,)).fetchone():
+            raise Problem("Esta NF-e já foi lançada no estoque.", 409)
+        if db.execute("SELECT 1 FROM supplier_note_blocks WHERE destination=? AND access_key=?", (destination, key)).fetchone():
+            raise Problem("Esta NF-e consta como cancelada ou denegada.", 409)
+    received_on = finance_date(data.get("received_on"), "a data da entrada")
+    if received_on > now().date().isoformat():
+        raise Problem("A data da entrada não pode estar no futuro.")
+    lines = data.get("lines")
+    if not isinstance(lines, list) or not 1 <= len(lines) <= 990 or not all(isinstance(line, dict) for line in lines):
+        raise Problem("Selecione pelo menos um produto para a entrada.")
+    source = {item["line"]: item for item in json.loads(note["items"])} if note else {}
+    receipt_id = db.execute("""INSERT INTO stock_receipts(request_key,access_key,destination,supplier,received_on,created_at)
+                              VALUES (?,?,?,?,?,?)""", (request_key, key, destination, supplier, received_on,
+                                                        now().isoformat(timespec="seconds"))).lastrowid
+    seen = set()
+    for index, data_line in enumerate(lines, 1):
+        quantity = integer(data_line, "quantity", "A quantidade de unidades", 1, 999_999)
+        cost = data_line.get("cost_cents")
+        if cost is not None:
+            cost = integer(data_line, "cost_cents", "O custo por unidade em centavos", 0)
+        number = integer(data_line, "line", "O número do item da NF-e", 1, 990) if note else index
+        if note and (number not in source or number in seen):
+            raise Problem("Os itens da entrada precisam pertencer à NF-e, sem repetir a mesma linha.")
+        seen.add(number)
+        if data_line.get("product_id") is None:
+            item = create_receipt_product(db, data_line, source.get(number), quantity, cost)
+        else:
+            item = product(db, integer(data_line, "product_id", "O código interno do produto", 1, 2**53 - 1))
+            if item["stock"] + quantity > 999_999_999:
+                raise Problem("A quantidade desta entrada excede o limite de estoque do produto.")
+            db.execute("UPDATE catalog.produtos SET estoque=estoque+? WHERE id=?", (quantity, item["id"]))
+            if data_line.get("update_cost") is True and cost is not None:
+                db.execute("UPDATE products SET cost_cents=? WHERE id=?", (cost, local_product_id(db, item)))
+        db.execute("""INSERT INTO stock_receipt_items(receipt_id,line,product_id,name,quantity,cost_cents)
+                      VALUES (?,?,?,?,?,?)""", (receipt_id, number, local_product_id(db, item), item["name"], quantity, cost))
+    return {"id": receipt_id}
+
+
+def create_receipt_product(db, data, source, quantity, cost):
+    name = string(data, "name", "o nome do produto", 100, required=True)
+    sku = string(data, "sku", "o código interno do produto", 40)
+    price = integer(data, "price_cents", "O preço de venda em centavos", 1)
+    ncm = source["ncm"] if source else ""
+    codes = {"ncm": ncm} if re.fullmatch(r"[0-9]{8}", ncm) else {}
+    return save_product(db, {"sku": sku, "name": name, "price_cents": price, "stock": quantity,
+                             "cost_cents": cost, "fiscal_codes": codes})
 
 
 def print_order(database, order_id, data):
@@ -1115,7 +1477,24 @@ def draft_order(database, order_id, data, gemini):
     return generate_draft(model, api_key, context)
 
 
+class StoreServer(ThreadingHTTPServer):
+    tls = None
+
+    def finish_request(self, request, client_address):
+        request.settimeout(30)
+        if self.tls:
+            with self.tls.wrap_socket(request, server_side=True) as secure:
+                super().finish_request(secure, client_address)
+        else:
+            super().finish_request(request, client_address)
+
+
 class Handler(BaseHTTPRequestHandler):
+    def origin(self):
+        scheme = "https" if isinstance(self.connection, ssl.SSLSocket) else "http"
+        return f"{scheme}://{self.headers['Host']}"
+
+
     def log_request(self, code="-", size="-"):
         self.log_message('"%s %s %s" %s %s', self.command, self.path.partition("?")[0], self.request_version, code, size)
 
@@ -1123,7 +1502,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         if cookie:
-            self.send_header("Set-Cookie", cookie)
+            self.send_header("Set-Cookie", cookie + ("; Secure" if isinstance(self.connection, ssl.SSLSocket) else ""))
         if location:
             self.send_header("Location", location)
         if attachment:
@@ -1136,6 +1515,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
     def handle_request(self):
+        audit_id = None
         path = urlsplit(self.path)
         assets = {
             "/": ("index.html", "text/html"),
@@ -1153,14 +1533,23 @@ class Handler(BaseHTTPRequestHandler):
             if not local:
                 if not lan or not lan.allows(self.client_address[0]):
                     raise Problem("Acesso disponível na rede configurada da loja.", 403)
-                public = (self.command == "GET" and path.path in ("/login", "/style.css")
-                          or self.command == "POST" and path.path == "/login")
-                if not public and not lan.authenticated(self.headers.get("Cookie", "")):
-                    if self.command == "GET" and not path.path.startswith("/api/"):
-                        return self.respond(303, b"", "text/plain", location="/login")
-                    raise Problem("Entre com o código de acesso da loja.", 401)
-            if self.command == "POST" and path.path == "/login" and lan:
-                if self.headers.get("Origin") not in (None, f"http://{self.headers['Host']}"):
+            cookie_header = self.headers.get("Cookie", "")
+            with connect(self.server.database) as db:
+                user = access.current_user(db, cookie_header)
+                setup = local and not db.execute("SELECT 1 FROM accounts LIMIT 1").fetchone()
+            if self.command == "GET" and path.path == "/login":
+                html = (ROOT / "public/login.html").read_text()
+                if setup:
+                    html = html.replace("Acesso à loja</h1>", "Criar primeiro administrador</h1>").replace(
+                        ">Entrar</button>", ">Criar administrador</button>").replace(
+                        '<label>Usuário', '<input type="hidden" name="setup" value="1"><label>Usuário')
+                return self.respond(200, html.encode(), "text/html; charset=utf-8")
+            if not user and path.path not in ("/login", "/style.css"):
+                if self.command == "GET" and not path.path.startswith("/api/"):
+                    return self.respond(303, b"", "text/plain", location="/login")
+                raise Problem("Entre com seu usuário e senha.", 401)
+            if self.command == "POST" and path.path == "/login":
+                if self.headers.get("Origin") not in (None, self.origin()):
                     raise Problem("A origem da solicitação não é permitida.", 403)
                 if self.headers.get_content_type() != "application/x-www-form-urlencoded":
                     raise Problem("Envie o código pelo formulário de acesso.", 415)
@@ -1168,19 +1557,46 @@ class Handler(BaseHTTPRequestHandler):
                     length = int(self.headers.get("Content-Length", "0"))
                     if not 1 <= length <= 2048:
                         raise ValueError()
-                    password = parse_qs(self.rfile.read(length).decode()).get("password", [""])[0].strip()
+                    fields = parse_qs(self.rfile.read(length).decode())
+                    username = fields.get("username", [""])[0].strip()
+                    password = fields.get("password", [""])[0]
                 except ValueError:
-                    raise Problem("Código de acesso inválido.") from None
-                if len(password) <= 128 and lan.checks_password(password):
-                    return self.respond(303, b"", "text/plain", cookie=lan.session_cookie(), location="/")
+                    raise Problem("Dados de acesso inválidos.") from None
+                with connect(self.server.database, write=True) as db:
+                    if setup and fields.get("setup") == ["1"] and not db.execute("SELECT 1 FROM accounts LIMIT 1").fetchone():
+                        add_account(db, username, password, admin=True)
+                    try:
+                        cookie = access.login(db, username, password, self.client_address[0])
+                    except access.LoginDelay:
+                        raise Problem("Aguarde antes de tentar entrar novamente.", 429) from None
+                if cookie:
+                    return self.respond(303, b"", "text/plain", cookie=cookie, location="/")
                 error_html = (ROOT / "public" / "login.html").read_text(encoding="utf-8").replace(
                     '<p class="notice error" role="alert" hidden></p>',
-                    '<p class="notice error" role="alert">Código de acesso incorreto.</p>',
+                    '<p class="notice error" role="alert">Usuário ou senha incorretos.</p>',
                 )
                 return self.respond(401, error_html.encode(), "text/html; charset=utf-8")
             if self.command == "GET" and path.path in assets:
                 filename, mime = assets[path.path]
                 return self.respond(200, (ROOT / "public" / filename).read_bytes(), f"{mime}; charset=utf-8")
+            sector = access.sector(path.path)
+            if sector and sector not in user["permissions"]:
+                raise Problem("Seu usuário não tem permissão para este setor.", 403)
+            if path.path.startswith("/api/accounts") and not user["admin"]:
+                raise Problem("Apenas o administrador pode gerenciar acessos.", 403)
+            if self.command == "POST" and path.path == "/api/entradas/xml":
+                xml = self.read_fiscal_xml()
+                destination = supplier_destination(required=True)
+                with connect(self.server.database, write=True) as db:
+                    identifier = entradas.save_note(db, entradas.read_note(xml, destination))
+                return self.respond(200, json.dumps({"id": identifier}).encode(), "application/json")
+            incoming_xml = re.fullmatch(r"/api/entradas/notas/([1-9][0-9]{0,14})/xml", path.path)
+            if self.command == "GET" and incoming_xml:
+                with connect(self.server.database) as db:
+                    note = entradas.note_detail(db, supplier_destination(required=True), int(incoming_xml[1]))
+                if note["xml"] is None:
+                    raise Problem("O XML completo desta NF-e ainda está indisponível.", 404)
+                return self.respond(200, note["xml"], "application/xml", note["access_key"] + ".xml")
             fiscal_match = re.fullmatch(r"/api/(sales|orders)/([1-9][0-9]{0,14})/fiscal(?:/([1-9][0-9]{0,14}))?", path.path)
             if fiscal_match:
                 return self.handle_fiscal(*fiscal_match.groups())
@@ -1213,28 +1629,78 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(200, html.encode(), "text/html; charset=utf-8")
             data = {}
             write = self.command != "GET"
+            certificate_route = path.path == "/api/fiscal/certificado"
+            setup_route = path.path == "/api/fiscal/configuracao"
+            can_edit_fiscal = bool(local and user and user["admin"])
+            if setup_route and not can_edit_fiscal:
+                raise Problem("A configuração fiscal está disponível ao administrador no computador da loja.", 403)
             if write:
-                if self.headers.get("Origin") not in (None, f"http://{self.headers['Host']}"):
+                origin = self.origin()
+                if certificate_route and not local:
+                    raise Problem("Troque o certificado no navegador do computador que executa a loja.", 403)
+                if self.headers.get("Origin") not in ((origin,) if certificate_route or setup_route else (None, origin)):
                     raise Problem("A origem da solicitação não é permitida.", 403)
                 if self.headers.get_content_type() != "application/json":
                     raise Problem("Envie os dados em JSON.", 415)
                 try:
                     length = int(self.headers.get("Content-Length", "0"))
-                    if not 1 <= length <= 256_000:
+                    limit = certificado_fiscal.MAX_REQUEST_BYTES if certificate_route else 256_000
+                    if not 1 <= length <= limit:
+                        if certificate_route:
+                            raise Problem("Selecione um arquivo de certificado A1 de até 1 MB.", 413)
                         raise Problem("Tamanho da solicitação inválido.", 413)
                     data = json.loads(self.rfile.read(length))
                 except (ValueError, RecursionError):
                     raise Problem("JSON inválido.") from None
                 if not isinstance(data, dict):
                     raise Problem("Formato de dados inválido.")
-            if self.command == "POST" and path.path == "/api/logout" and lan:
+            if self.command == "POST" and path.path == "/api/logout":
+                with connect(self.server.database, write=True) as db:
+                    db.execute("DELETE FROM account_sessions WHERE token=?", (access.token_key(cookie_header),))
                 return self.respond(200, b'{"ok":true}', "application/json",
                                     cookie=f"{COOKIE}=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict")
             print_match = re.fullmatch(r"/api/orders/([1-9][0-9]{0,14})/print", path.path)
             draft_match = re.fullmatch(r"/api/orders/([1-9][0-9]{0,14})/draft", path.path)
             issue = re.fullmatch(r"/api/(orders|sales)/([1-9][0-9]{0,14})/fiscal/(emitir|consultar)", path.path)
-            if self.command == "POST" and issue:
-                result = issue_note(self.server.database, issue[1], int(issue[2]), issue[3], data)
+            cancellation = re.fullmatch(r"/api/sales/([1-9][0-9]{0,14})/cancelar", path.path)
+            if write and (issue or certificate_route or setup_route or path.path in ("/api/entradas/receber", "/api/accounts")):
+                action = self.command + " " + path.path
+                target = ""
+                if path.path == "/api/accounts":
+                    operation = data.get("action")
+                    if operation in ("enable", "disable", "logout", "password"):
+                        action += " " + operation
+                    if type(data.get("id")) is int:
+                        target = str(data["id"])
+                with connect(self.server.database, write=True) as db:
+                    audit_id = db.execute("INSERT INTO security_audit(actor,action,target,result) VALUES (?,?,?,?)",
+                                          (user["username"], action, target, "iniciada")).lastrowid
+            if certificate_route and self.command in ("GET", "POST"):
+                if write:
+                    with fiscal_lock(self.server.database):
+                        result = fiscal_configuration(self.server.database, local, data, can_edit=can_edit_fiscal)
+                else:
+                    result = fiscal_configuration(self.server.database, local, can_edit=can_edit_fiscal)
+                status = 200
+            elif setup_route and self.command in ("GET", "PUT"):
+                cfg_path = emissao.settings_path().resolve()
+                if write:
+                    with fiscal_lock(self.server.database):
+                        configuracao_fiscal.save(cfg_path, data)
+                        result = fiscal_configuration(self.server.database, local, can_edit=True)
+                else:
+                    result = configuracao_fiscal.editor(cfg_path)
+                status = 200
+            elif self.command == "POST" and issue:
+                result = issue_note(self.server.database, issue[1], int(issue[2]), issue[3], data,
+                                    catalog=self.server.catalog_database if issue[1] == "sales" else None)
+                status = 200
+            elif self.command == "POST" and path.path == "/api/entradas/consultar":
+                key = string(data, "access_key", "A chave de acesso", 64).upper()
+                key = re.sub(r"\s+", "", key)
+                if key and not entradas.key_model_55(key):
+                    raise Problem("Informe a chave de acesso de 44 caracteres de uma NF-e modelo 55.")
+                result = sync_supplier_notes(self.server.database, key or None)
                 status = 200
             elif self.command == "POST" and print_match:
                 result = print_order(self.server.database, int(print_match[1]), data)
@@ -1246,15 +1712,35 @@ class Handler(BaseHTTPRequestHandler):
                 uses_catalog = (
                     path.path == "/api/products"
                     or path.path.startswith("/api/products/")
-                    or (path.path == "/api/sales" and self.command == "POST")
+                    or (cancellation and self.command == "POST")
+                    or (path.path in ("/api/sales", "/api/entradas/receber") and self.command == "POST")
                 )
                 catalog = self.server.catalog_database if uses_catalog else None
                 with connect(self.server.database, write=write, catalog=catalog) as db:
                     db.create_function("casefold", 1, str.casefold)
-                    result = dispatch(db, self.command, path.path, parse_qs(path.query), data)
-                status = 201 if self.command == "POST" else 200
-                if self.command == "GET" and path.path == "/api/config" and lan:
-                    result["network"] = {"url": lan.url, "code": lan.password} if local else {"remote": True}
+                    if path.path == "/api/sales" and write and data.get("seller_id") is not None and "comissoes" not in user["permissions"]:
+                        raise Problem("Sem permissão para registrar comissão.", 403)
+                    if cancellation and self.command == "POST":
+                        result = cancel_sale(db, int(cancellation[1]), data, user["username"])
+                    elif path.path == "/api/accounts/audit" and not write:
+                        result = rows(db, "SELECT occurred_at,actor,action,target,result FROM security_audit ORDER BY id DESC LIMIT 100")
+                    elif path.path == "/api/accounts":
+                        result = manage_accounts(db, self.command, data)
+                    else:
+                        result = dispatch(db, self.command, path.path, parse_qs(path.query), data)
+                status = 201 if self.command == "POST" and not cancellation else 200
+                if path.path == "/api/config":
+                    result["user"] = user
+                    if lan and user["admin"]:
+                        result["network"] = {"url": lan.url}
+                if isinstance(result, dict) and "fiscal" not in user["permissions"]:
+                    result.pop("fiscal_documents", None)
+                    result.pop("emission", None)
+                if isinstance(result, dict) and "comissoes" not in user["permissions"]:
+                    result.pop("commission_cents", None)
+                    for line in result.get("lines", []):
+                        for key in ("rate", "commission_cents", "voided_at"):
+                            line.pop(key, None)
         except (Problem, ErroImpressao, DraftError, fiscal.FiscalError) as error:
             status, result = error.status, {"error": str(error)}
         except CatalogStorageError as error:
@@ -1262,26 +1748,42 @@ class Handler(BaseHTTPRequestHandler):
         except sqlite3.OperationalError as error:
             self.log_error("Erro de armazenamento: %s", error)
             status, result = 503, {"error": "Banco temporariamente indisponível. Tente novamente."}
+        if audit_id is not None:
+            outcome = f"HTTP {status}"
+            if isinstance(result, dict) and result.get("state") in ("autorizada", "rejeitada", "pendente"):
+                outcome += " " + result["state"]
+            if isinstance(result, dict) and type(result.get("id")) is int:
+                target = str(result["id"])
+            if path.path == "/api/accounts" and self.command == "POST" and status < 300:
+                target = str(next(row["id"] for row in result if row["username"] == data["username"].strip()))
+            with connect(self.server.database, write=True) as db:
+                db.execute("UPDATE security_audit SET target=?,result=? WHERE id=?", (target, outcome, audit_id))
         self.respond(status, json.dumps(result, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+
+    def read_fiscal_xml(self):
+        if self.headers.get("Origin") not in (None, self.origin()):
+            raise Problem("A origem da solicitação não é permitida.", 403)
+        if self.headers.get_content_type() not in ("application/xml", "text/xml"):
+            raise Problem("Envie o arquivo da nota em XML.", 415)
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if not 1 <= length <= fiscal.MAX_XML_BYTES:
+            raise Problem("Selecione um arquivo XML de até 1 MB.", 413)
+        xml = self.rfile.read(length)
+        if len(xml) != length:
+            raise Problem("O envio do arquivo XML ficou incompleto.")
+        return xml
 
     def handle_fiscal(self, origin, identifier, document_id):
         write = self.command in ("POST", "DELETE")
-        if write and self.headers.get("Origin") not in (None, f"http://{self.headers['Host']}"):
+        if write and self.headers.get("Origin") not in (None, self.origin()):
             raise Problem("A origem da solicitação não é permitida.", 403)
         identifier = int(identifier)
         xml = None
         if self.command == "POST" and document_id is None:
-            if self.headers.get_content_type() not in ("application/xml", "text/xml"):
-                raise Problem("Envie o arquivo da nota em XML.", 415)
-            try:
-                length = int(self.headers.get("Content-Length", "0"))
-            except ValueError:
-                length = 0
-            if not 1 <= length <= fiscal.MAX_XML_BYTES:
-                raise Problem("Selecione um arquivo XML de até 1 MB.", 413)
-            xml = self.rfile.read(length)
-            if len(xml) != length:
-                raise Problem("O envio do arquivo XML ficou incompleto.")
+            xml = self.read_fiscal_xml()
         with connect(self.server.database, write=write) as db:
             column = fiscal.origin_column(origin)
             if self.command == "GET" and document_id is not None:
@@ -1289,6 +1791,8 @@ class Handler(BaseHTTPRequestHandler):
                              (int(document_id), identifier), "XML não encontrado.")
                 return self.respond(200, record["xml"], "application/xml", record["key"] + ".xml")
             if xml is not None:
+                if origin == "sales" and db.execute("SELECT 1 FROM sale_cancellations WHERE sale_id=?", (identifier,)).fetchone():
+                    raise Problem("A venda está cancelada. O vínculo de novos XMLs está desabilitado.", 409)
                 result = fiscal.attach_document(db, origin, identifier, xml)
             elif self.command == "DELETE" and document_id is not None:
                 if db.execute("SELECT 1 FROM fiscal_issues WHERE document_id=?", (int(document_id),)).fetchone():
@@ -1308,26 +1812,59 @@ def main():
     parser = argparse.ArgumentParser(description="Sistema local de atendimento e vendas.")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--lan", help="IPv4 do computador da loja com a máscara da rede, por exemplo 192.168.1.8/24")
+    parser.add_argument("--tls-cert", type=Path, help="Cadeia de certificados HTTPS em PEM")
+    parser.add_argument("--tls-key", type=Path, help="Chave privada HTTPS em PEM")
     parser.add_argument("--ai-model", help="Modelo do Gemini para rascunhos de laudo")
     parser.add_argument("--gemini-env", type=Path, default=BOT_ROOT / ".env",
                         help="Arquivo de configuração do Gemini")
-    parser.add_argument("--database", type=Path, default=ROOT / "dados" / "loja.sqlite3",
+    parser.add_argument("--database", type=Path, default=pasta_dados() / "loja.sqlite3",
                         help="Banco de ordens de serviço, vendas e comissões da loja")
     parser.add_argument("--catalog-database", type=Path,
-                        default=BOT_ROOT / os.getenv("BOT_DB_PATH", "database/produtos.db"),
+                        default=None,
                         help="Banco do Messenger Bot que compartilha produtos e estoque")
+    parser.add_argument("--abrir", action="store_true", help="Abrir o navegador ao iniciar")
     args = parser.parse_args()
+    catalogo_local = os.name == "nt" and args.catalog_database is None and not os.getenv("BOT_DB_PATH")
+    if args.catalog_database is None:
+        args.catalog_database = (args.database.parent / "produtos.db" if catalogo_local
+                                 else BOT_ROOT / os.getenv("BOT_DB_PATH", "database/produtos.db"))
     try:
         interface = local_network(args.lan) if args.lan else None
     except ValueError as error:
         parser.error(str(error))
-    with ThreadingHTTPServer(("0.0.0.0" if interface else "127.0.0.1", args.port), Handler) as server:
+    tls = None
+    if interface or args.tls_cert or args.tls_key:
+        if not (args.tls_cert and args.tls_key):
+            parser.error("O acesso em rede exige --tls-cert e --tls-key.")
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.minimum_version = ssl.TLSVersion.TLSv1_2
+        try:
+            tls.load_cert_chain(args.tls_cert, args.tls_key)
+        except OSError as error:
+            parser.error(f"Não foi possível carregar o certificado HTTPS: {error}")
+    with StoreServer(("0.0.0.0" if interface else "127.0.0.1", args.port), Handler) as server:
         try:
             if args.catalog_database.resolve() == args.database.resolve():
                 raise ValueError("Informe bancos diferentes para o catálogo do bot e a origem da loja.")
-            args.database.parent.mkdir(parents=True, exist_ok=True)
+            server.tls = tls
+            args.database.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if args.database.parent.resolve() == ROOT / "dados":
+                args.database.parent.chmod(0o700)
+            if catalogo_local and not args.catalog_database.exists():
+                if args.database.exists() and args.database.stat().st_size:
+                    raise ValueError("Restaure o produtos.db associado à loja ou indique --catalog-database.")
+                from armazenamento_loja import criar_catalogo_local
+                criar_catalogo_local(args.catalog_database)
+            args.database.touch(mode=0o600, exist_ok=True)
+            args.database.chmod(0o600)
+            try:
+                with fiscal_lock(args.database):
+                    certificado_fiscal.migrate(args.database)
+            except (ValueError, fiscal.FiscalError, Problem, OSError):
+                print("Migração do A1 pendente. Confira o cofre do usuário e reinicie a loja.", file=sys.stderr)
             with connect(args.database) as db:
                 db.executescript(SCHEMA)
+                db.executescript(access.SCHEMA)
                 comissoes.migrate_entries(db)
                 migrate_sale_discounts(db)
                 faturamento.migrate_costs(db)
@@ -1337,8 +1874,7 @@ def main():
             with connect(args.database, catalog=args.catalog_database) as db:
                 initialize_catalog(db)
             port = server.server_address[1]
-            access_file = args.database.with_suffix(args.database.suffix + ".acesso-rede")
-            server.lan = LanAccess(interface, port, access_file) if interface else None
+            server.lan = LanAccess(interface, port) if interface else None
         except (ValueError, OSError, sqlite3.Error) as error:
             parser.exit(1, f"Não foi possível conectar a loja ao catálogo {args.catalog_database}: {error}\n")
         port = server.server_address[1]
@@ -1348,7 +1884,11 @@ def main():
         server.database = args.database
         server.catalog_database = args.catalog_database
         server.gemini = gemini_config(args.gemini_env, args.ai_model)
-        print(f"Sistema da loja em http://127.0.0.1:{port}", flush=True)
+        scheme = "https" if tls else "http"
+        print(f"Sistema da loja em {scheme}://127.0.0.1:{port}", flush=True)
+        if args.abrir:
+            import webbrowser
+            webbrowser.open(f"{scheme}://127.0.0.1:{port}")
         if server.lan:
             print(f"Acesso na rede em {server.lan.url}", flush=True)
         try:

@@ -1,3 +1,5 @@
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 
@@ -13,6 +15,26 @@ CATALOG_PRODUCTS = """
 
 class CatalogStorageError(ValueError):
     pass
+
+
+def criar_catalogo_local(path):
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("""CREATE TABLE IF NOT EXISTS produtos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                nome TEXT NOT NULL,
+                categoria TEXT,
+                descricao TEXT NOT NULL,
+                condicao TEXT NOT NULL CHECK(condicao IN ('novo', 'usado')),
+                preco REAL NOT NULL CHECK(preco >= 0),
+                preco_minimo REAL,
+                estoque INTEGER NOT NULL DEFAULT 1 CHECK(estoque >= 0),
+                garantia TEXT,
+                pagamento TEXT,
+                entrega TEXT,
+                ativo INTEGER NOT NULL DEFAULT 1,
+                criado_em DATETIME DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
 
 
 def attach_catalog(db, path):

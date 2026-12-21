@@ -11,8 +11,8 @@
     <form id="login-form" class="card" method="post" action="/login">
       <p class="login-brand">Over System <span>Electronics</span></p>
       <h1>Acesso à loja</h1>
-      <p>Use o código exibido em <strong>Acesso na rede</strong> no computador da loja.</p>
-      <label>Código de acesso<input name="password" type="password" autocomplete="current-password" maxlength="128" required autofocus></label>
+      <label>Usuário<input name="username" autocomplete="username" maxlength="48" pattern="[A-Za-z0-9_.\-]+" required autofocus></label>
+      <label>Senha<input name="password" type="password" autocomplete="current-password" minlength="8" maxlength="128" required></label>
       <div class="actions"><button type="submit">Entrar</button></div>
       <p class="notice error" role="alert" hidden></p>
     </form>

@@ -50,10 +50,11 @@ def raster_etiqueta(ordem, largura_mm, altura_mm, numero):
     try:
         from PIL import Image, ImageDraw, ImageFont
 
-        fonte = ImageFont.truetype("DejaVuSans.ttf", 25)
+        regular, bold = ("arial.ttf", "arialbd.ttf") if os.name == "nt" else ("DejaVuSans.ttf", "DejaVuSans-Bold.ttf")
+        fonte = ImageFont.truetype(regular, 25)
         tamanho_marca = 23 if largura_mm < 28 else 26
-        marca = ImageFont.truetype("DejaVuSans-Bold.ttf", tamanho_marca)
-        subtitulo = ImageFont.truetype("DejaVuSans-Bold.ttf", 17)
+        marca = ImageFont.truetype(bold, tamanho_marca)
+        subtitulo = ImageFont.truetype(bold, 17)
     except (ImportError, OSError):
         raise ErroImpressao(
             "Para imprimir pelo USB, instale Pillow e a fonte DejaVu Sans. Consulte o guia."
@@ -118,10 +119,32 @@ def esperar_porta(poller, limite):
         raise OSError(errno.EIO, "Impressora desconectada ou indisponível")
 
 
+def enviar_windows(comandos):
+    import win32print
+    fila = os.getenv("LOJA_IMPRESSORA_WINDOWS")
+    if not fila:
+        raise ErroImpressao("Informe a fila da impressora ESC/POS na variável LOJA_IMPRESSORA_WINDOWS.")
+    handle = win32print.OpenPrinter(fila)
+    try:
+        win32print.StartDocPrinter(handle, 1, ("Etiqueta da loja", None, "RAW"))
+        try:
+            if win32print.WritePrinter(handle, bytes(comandos)) != len(comandos):
+                raise ErroImpressao("A fila recebeu apenas parte da etiqueta.")
+            win32print.EndDocPrinter(handle)
+        except Exception:
+            win32print.AbortPrinter(handle)
+            raise
+    finally:
+        win32print.ClosePrinter(handle)
+
+
 def enviar_usb(comandos):
     if not TRAVA.acquire(blocking=False):
         raise ErroImpressao("Já existe um envio para a impressora. Aguarde e tente novamente.", 409)
     try:
+        if os.name == "nt":
+            enviar_windows(comandos)
+            return
         fd = os.open(PORTA, os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY)
         try:
             if not stat.S_ISCHR(os.fstat(fd).st_mode):

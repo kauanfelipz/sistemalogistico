@@ -18,11 +18,14 @@
       <a href="#clientes"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="8" r="4"/><path d="M3 21v-2a7 7 0 0 1 14 0v2 M17 5a4 4 0 0 1 0 7 M19 15a6 6 0 0 1 3 5"/></svg>Clientes</a>
       <a href="#ordens"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5H5v16h14V5h-2 M9 3h6v4H9z M8 11h8 M8 15h6"/></svg>Ordens de serviço</a>
       <a href="#produtos"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7l9-4 9 4-9 4z M3 7v10l9 4 9-4V7 M12 11v10"/></svg>Produtos e estoque</a>
+      <a href="#entradas"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10v10h16V10 M12 3v11 M8 10l4 4 4-4"/></svg>Entradas de estoque</a>
       <a href="#vendas"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h3l2 11h10l3-8H7 M10 19h.01 M17 19h.01"/></svg>Vendas</a>
       <a href="#faturamento"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 20h18 M5 16v-5h3v5z M11 16V8h3v8z M17 16V4h3v12z"/></svg>Faturamento</a>
       <a href="#comissoes"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 19h18 M4 15l5-5 4 3 7-8 M15 5h5v5"/></svg>Comissões</a>
+      <a href="#fiscal"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h9l3 3v15H6z M14 3v5h4 M9 12h6 M9 16h6"/></svg>Fiscal</a>
     </nav>
     <div class="network-actions">
+      <button class="secondary" id="accounts-open" hidden>Usuários e permissões</button>
       <button class="secondary" id="show-network" type="button" hidden>Acesso na rede</button>
       <button class="secondary" id="leave-network" type="button" hidden>Sair do sistema</button>
     </div>
@@ -129,7 +132,7 @@
       </div>
       <div id="order-detail" class="card" hidden>
         <header class="order-header">
-          <a href="#ordens" class="back-link">Voltar às ordens</a>
+          <a href="#ordens" class="back-link" id="order-detail-back">Voltar às ordens</a>
           <div class="card-heading">
             <div><h2 id="order-title"></h2><p id="order-detail-subtitle"></p></div>
             <div class="actions order-actions">
@@ -252,7 +255,7 @@
           <div class="actions"><button type="submit">Salvar OS</button></div>
           <p class="notice" role="status" hidden></p>
         </form>
-        <details class="fiscal-panel">
+        <details class="fiscal-panel" id="order-notes-panel">
           <summary>Notas fiscais da OS</summary>
           <form class="fiscal-issue" id="order-issue">
             <div class="fields">
@@ -263,6 +266,7 @@
             <div class="actions">
               <button type="submit">Emitir NFS-e</button>
               <button type="button" class="secondary" data-consult>Consultar envio</button>
+              <a class="button secondary" href="#fiscal">Certificado A1</a>
             </div>
             <p class="notice" role="status" hidden></p>
           </form>
@@ -323,6 +327,49 @@
           <div id="products-table" class="table-wrap"></div>
         </div>
       </div>
+    </section>
+
+    <section id="entradas" class="screen" hidden>
+      <header class="page-heading page-heading-actions">
+        <div><h1>Entradas de estoque</h1><p>Confira as compras dos fornecedores antes de adicionar os itens ao catálogo.</p></div>
+        <button id="incoming-manual" type="button">Lançar manualmente</button>
+      </header>
+      <div class="split incoming-tools">
+        <section class="card" aria-labelledby="incoming-sync-title">
+          <h2 id="incoming-sync-title">Consultar notas na SEFAZ</h2>
+          <p id="incoming-issuer" class="billing-help"></p>
+          <button id="incoming-sync" type="button" disabled>Consultar NF-e recebidas</button>
+          <form id="incoming-key-search" class="incoming-key-search">
+            <label>Chave de acesso da NF-e<input name="access_key" maxlength="64" autocomplete="off" spellcheck="false" required></label>
+            <button type="submit" class="secondary" disabled>Consultar pela chave</button>
+          </form>
+          <p id="incoming-sync-wait" class="billing-help" hidden></p>
+          <p class="notice" role="status" hidden></p>
+          <p id="incoming-last-query" class="billing-help" hidden></p>
+        </section>
+        <form id="incoming-xml" class="card">
+          <h2>Importar XML do fornecedor</h2>
+          <div class="billing-filters">
+            <label>Arquivo da NF-e<input name="xml" type="file" accept=".xml,application/xml,text/xml" required></label>
+            <button type="submit" disabled>Importar XML</button>
+          </div>
+          <p class="notice" role="status" hidden></p>
+        </form>
+      </div>
+      <section class="card incoming-list" aria-labelledby="incoming-notes-title">
+        <h2 id="incoming-notes-title">Notas recebidas</h2>
+        <form id="incoming-search" class="filters incoming-filters">
+          <label>Buscar compras<input name="q" type="search" maxlength="150" placeholder="Fornecedor, número ou chave da NF-e"></label>
+          <button type="submit">Buscar</button>
+        </form>
+        <p class="billing-help">Se só houver resumo, obtenha o XML completo com o fornecedor ou pelo Portal da NF-e e importe o arquivo.</p>
+        <p class="notice" role="status" hidden></p>
+        <div id="incoming-notes-table" class="table-wrap"></div>
+      </section>
+      <section class="card" aria-labelledby="incoming-receipts-title">
+        <h2 id="incoming-receipts-title">Entradas lançadas</h2>
+        <div id="incoming-receipts-table" class="table-wrap"></div>
+      </section>
     </section>
 
     <section id="vendas" class="screen" hidden>
@@ -463,7 +510,7 @@
             <h2>Produtos vendidos no mês</h2>
             <a class="button secondary" href="#produtos">Editar custos no catálogo</a>
           </div>
-          <p class="billing-help">A margem considera o valor de venda após descontos, o custo registrado na venda e a comissão. Quando falta custo, a margem exibida cobre somente as unidades com custo informado.</p>
+          <p class="billing-help">O valor após comissão desconta a comissão da venda líquida. A margem também desconta o custo e cobre as unidades que tinham custo registrado na venda.</p>
           <div id="billing-product-table" class="table-wrap"></div>
         </div>
         <div id="billing-payables" class="billing-panel" hidden>
@@ -571,7 +618,215 @@
         </form>
       </div>
     </section>
+    <section id="fiscal" class="screen" hidden>
+      <header class="page-heading">
+        <h1>Fiscal</h1>
+        <p>Emita e consulte notas de vendas e serviços.</p>
+      </header>
+      <div class="split">
+        <section class="card" aria-labelledby="fiscal-details-title">
+          <h2 id="fiscal-details-title">Dados da emissão</h2>
+          <p id="certificate-status" class="notice" role="status">Carregando…</p>
+          <dl class="facts fiscal-facts">
+            <div><dt>Razão social</dt><dd id="fiscal-issuer">—</dd></div>
+            <div><dt>CNPJ do emitente</dt><dd id="fiscal-cnpj">—</dd></div>
+            <div><dt>Ambiente</dt><dd id="fiscal-environment">—</dd></div>
+            <div><dt>Validade do certificado</dt><dd id="certificate-expiry">—</dd></div>
+          </dl>
+          <div class="actions" id="fiscal-setup-actions" hidden>
+            <button class="secondary" id="open-fiscal-setup" type="button">Configurar emissão</button>
+          </div>
+          <p id="fiscal-setup-saved" class="notice" role="status" hidden></p>
+        </section>
+        <section class="card" aria-labelledby="certificate-upload-title">
+          <h2 id="certificate-upload-title">Certificado digital A1</h2>
+          <p id="certificate-upload-help" hidden></p>
+          <form id="certificate-form" method="post" hidden>
+            <fieldset disabled>
+              <div class="fields">
+                <label>Arquivo do certificado<input name="certificate" type="file" accept=".pfx,.p12" required aria-describedby="certificate-file-help"><small id="certificate-file-help">.pfx ou .p12, até 1 MB</small></label>
+                <label>Senha do certificado<input name="password" type="password" autocomplete="off" maxlength="256" required></label>
+              </div>
+              <div class="actions"><button type="submit">Salvar certificado</button></div>
+            </fieldset>
+            <p class="notice" role="status" hidden></p>
+          </form>
+        </section>
+      </div>
+      <section id="fiscal-transactions" class="card fiscal-history" aria-labelledby="fiscal-transactions-title">
+        <h2 id="fiscal-transactions-title">Histórico de transações</h2>
+        <form id="fiscal-transaction-filters" class="filters fiscal-history-filters">
+          <label>Buscar<input type="search" name="q" maxlength="150" placeholder="Número, cliente ou produto"></label>
+          <label>Tipo de nota<select name="model">
+            <option value="">Todos</option><option value="65">NFC-e de venda</option><option value="NFSe">NFS-e de serviço</option>
+          </select></label>
+          <label>Mês <small>(opcional)</small><input type="month" name="month" placeholder="AAAA-MM"></label>
+          <button type="submit">Filtrar</button>
+        </form>
+        <p id="fiscal-transactions-environment" class="billing-help" hidden></p>
+        <p class="notice" role="status" hidden></p>
+        <div id="fiscal-transaction-table" class="table-wrap"></div>
+        <div id="fiscal-transaction-pages" class="actions" hidden>
+          <button id="fiscal-transaction-prev" type="button" class="secondary">Anterior</button>
+          <span id="fiscal-transaction-page" aria-live="polite"></span>
+          <button id="fiscal-transaction-next" type="button" class="secondary">Próxima</button>
+        </div>
+      </section>
+    </section>
   </main>
+
+  <dialog id="incoming-dialog" aria-labelledby="incoming-title">
+    <header class="card-heading">
+      <h2 id="incoming-title">Entrada de estoque</h2>
+      <form method="dialog"><button type="submit" class="secondary">Fechar</button></form>
+    </header>
+    <p id="incoming-note-info" class="billing-help" hidden></p>
+    <div id="incoming-note-assets" class="actions" hidden></div>
+    <div id="incoming-receipt-details" class="table-wrap" hidden></div>
+    <form id="incoming-receive-form" method="post" hidden>
+      <div class="fields">
+        <label data-incoming-manual>Fornecedor<input name="supplier" maxlength="120"></label>
+        <label data-incoming-manual>Chave da NF-e <small>(opcional)</small><input name="access_key" maxlength="44"></label>
+        <label>Data da entrada<input name="received_on" type="date" required></label>
+      </div>
+      <p class="billing-help incoming-items-help">Confira a quantidade em unidades do estoque e o custo por unidade. Ao cadastrar um produto novo, informe também o preço de venda.</p>
+      <datalist id="incoming-catalog-options"></datalist>
+      <div id="incoming-lines"></div>
+      <div class="actions">
+        <button type="button" class="secondary" id="incoming-add-line">Adicionar item</button>
+        <button type="submit">Confirmar entrada no estoque</button>
+      </div>
+      <p class="notice" role="status" hidden></p>
+    </form>
+  </dialog>
+
+  <template id="incoming-line-template">
+    <fieldset class="fiscal-setup-section incoming-line">
+      <legend></legend>
+      <p class="billing-help" data-incoming-line-info hidden></p>
+      <div class="fields">
+        <label>Destino do item<select data-incoming-action required>
+          <option value="">Selecione</option><option value="existing">Usar produto do catálogo</option>
+          <option value="new">Cadastrar produto novo</option><option value="skip">Não lançar este item</option>
+        </select></label>
+        <label data-incoming-existing hidden>Produto do catálogo<input data-incoming-product list="incoming-catalog-options" autocomplete="off"></label>
+        <label data-incoming-new hidden>Nome do produto<input data-incoming-name maxlength="100"></label>
+        <label data-incoming-new hidden>Código interno <small>(opcional)</small><input data-incoming-sku maxlength="40"></label>
+        <label data-incoming-new hidden>Preço de venda (R$)<input data-incoming-price maxlength="14" inputmode="decimal"></label>
+        <label data-incoming-stock>Quantidade recebida<input data-incoming-quantity type="number" min="1" max="999999" step="1" required></label>
+        <label data-incoming-stock>Custo unitário (R$)<input data-incoming-cost maxlength="14" inputmode="decimal"></label>
+        <label data-incoming-existing class="fiscal-option" hidden><input data-incoming-update type="checkbox"> Usar o custo informado nas próximas vendas</label>
+      </div>
+      <button type="button" class="secondary" data-incoming-remove hidden>Remover item</button>
+    </fieldset>
+  </template>
+
+  <dialog id="fiscal-setup-dialog" aria-labelledby="fiscal-setup-title">
+    <header class="card-heading">
+      <h2 id="fiscal-setup-title">Configurar emissão fiscal</h2>
+      <form method="dialog"><button class="secondary" type="submit">Fechar</button></form>
+    </header>
+    <p id="fiscal-setup-loading" class="notice" role="status" hidden></p>
+    <form id="fiscal-setup-form" method="post" hidden>
+      <p class="billing-help">Preencha os dados do emitente e os parâmetros dos tipos de nota que a loja emite. Use os dados informados pela contabilidade.</p>
+      <fieldset class="fiscal-setup-section">
+        <legend>Emitente em Montes Claros/MG</legend>
+        <div class="fields">
+          <label>Ambiente de emissão<select name="ambiente" required>
+            <option value="homologacao">Homologação (teste)</option><option value="producao">Produção</option>
+          </select></label>
+          <label>CNPJ<input name="emitente.cnpj" maxlength="18" required></label>
+          <label class="wide">Razão social<input name="emitente.razao_social" maxlength="60" required></label>
+          <label>Inscrição estadual<input name="emitente.ie" maxlength="20"></label>
+          <label>CEP<input name="emitente.cep" maxlength="9" inputmode="numeric"></label>
+          <label>Logradouro<input name="emitente.logradouro" maxlength="60"></label>
+          <label>Número<input name="emitente.numero" maxlength="60"></label>
+          <label>Bairro<input name="emitente.bairro" maxlength="60"></label>
+        </div>
+      </fieldset>
+      <fieldset class="fiscal-setup-section">
+        <legend>Transição no ambiente de teste</legend>
+        <label>Testar IBS/CBS a partir de <small>(opcional)</small>
+          <input name="ibs_cbs_homologacao_desde" type="date" aria-describedby="fiscal-ibs-test-date-help">
+        </label>
+        <p id="fiscal-ibs-test-date-help" class="billing-help">Até a véspera, as novas notas de homologação usam os tributos já cadastrados, sem os grupos de IBS/CBS. Na data escolhida, o teste passa a exigir os parâmetros de IBS/CBS. Em homologação, essa data tem prioridade sobre a antecipação na NFC-e.</p>
+      </fieldset>
+      <details class="fiscal-panel fiscal-setup-section">
+        <summary>NFC-e de vendas</summary>
+        <div class="fields fiscal-codes">
+          <label>Série da NFC-e<input name="nfce.serie" type="number" min="1" max="999" step="1"></label>
+          <label>Primeiro número da NFC-e<input name="nfce.primeiro_numero" type="number" min="1" max="999999999" step="1"></label>
+          <label>Regime de IBS/CBS<select name="nfce.regime_ibs_cbs">
+            <option value="">Selecione se aplicável</option><option value="DAS">No DAS</option><option value="REGULAR">Regime regular</option>
+          </select></label>
+          <label class="fiscal-option"><input name="nfce.incluir_ibs_cbs" type="checkbox"> Antecipar IBS/CBS na NFC-e</label>
+        </div>
+        <div class="fiscal-row-group" data-fiscal-rows="produtos">
+          <div class="card-heading"><h3>Dados de produtos para a NFC-e</h3><button class="secondary" type="button" data-add-fiscal-row>Adicionar produto</button></div>
+          <p class="billing-help">Use o mesmo código exibido em Produtos e estoque.</p>
+          <div data-fiscal-row-list></div>
+        </div>
+        <div class="fiscal-row-group" data-fiscal-rows="aliquotas_por_mes">
+          <div class="card-heading"><h3>Alíquotas mensais de IBS/CBS</h3><button class="secondary" type="button" data-add-fiscal-row>Adicionar mês</button></div>
+          <div data-fiscal-row-list></div>
+        </div>
+      </details>
+      <details class="fiscal-panel fiscal-setup-section">
+        <summary>NFS-e de serviços</summary>
+        <div class="fields fiscal-codes">
+          <label>Série da NFS-e<input name="nfse.serie" type="number" min="1" max="49999" step="1"></label>
+          <label>Primeiro número da NFS-e<input name="nfse.primeiro_numero" type="number" min="1" max="999999999999999" step="1"></label>
+          <label>Inscrição municipal<input name="nfse.inscricao_municipal" maxlength="30"></label>
+          <label>Leiaute da NFS-e<select name="nfse.leiaute" required></select></label>
+          <label>Opção pelo Simples Nacional<select name="nfse.regime.opSimpNac">
+            <option value="">Selecione</option><option value="1">Não optante</option><option value="2">MEI</option><option value="3">ME/EPP optante</option>
+          </select></label>
+          <label>Apuração no Simples Nacional (regApTribSN)<input name="nfse.regime.regApTribSN" type="number" min="1" max="3" step="1"></label>
+          <label>Regime especial de tributação (regEspTrib)<input name="nfse.regime.regEspTrib" type="number" min="0" max="99" step="1"></label>
+          <label>Apuração do IBS/CBS (regApIBSCBSSN)<input name="nfse.regime.regApIBSCBSSN" type="number" min="1" max="3" step="1"></label>
+          <label>Tributação do ISS (tribISSQN)<input name="nfse.tributos.tribISSQN" type="number" min="1" max="4" step="1"></label>
+          <label>Retenção do ISS (tpRetISSQN)<input name="nfse.tributos.tpRetISSQN" type="number" min="1" max="3" step="1"></label>
+          <label>Alíquota do ISS (%)<input name="nfse.tributos.pAliq" maxlength="8" inputmode="decimal"></label>
+          <label>Tributos aproximados do Simples (%)<input name="nfse.tributos.pTotTribSN" maxlength="8" inputmode="decimal"></label>
+          <label>CST de PIS/COFINS<input name="nfse.tributos.piscofins_cst" maxlength="2" inputmode="numeric"></label>
+          <label>Retenção de PIS/COFINS<input name="nfse.tributos.tpRetPisCofins" type="number" min="0" max="9" step="1"></label>
+        </div>
+        <fieldset class="fiscal-setup-section fiscal-total-rates">
+          <legend>Tributos aproximados para não optantes</legend>
+          <div class="fields">
+            <label>Federais (%)<input name="nfse.tributos.pTotTrib.pTotTribFed" maxlength="8" inputmode="decimal"></label>
+            <label>Estaduais (%)<input name="nfse.tributos.pTotTrib.pTotTribEst" maxlength="8" inputmode="decimal"></label>
+            <label>Municipais (%)<input name="nfse.tributos.pTotTrib.pTotTribMun" maxlength="8" inputmode="decimal"></label>
+          </div>
+        </fieldset>
+      </details>
+      <div class="actions"><button type="submit">Salvar configuração</button></div>
+      <p class="notice" role="status" hidden></p>
+    </form>
+  </dialog>
+
+  <template id="fiscal-produtos-template">
+    <div class="fiscal-table-row">
+      <div class="fields">
+        <label>Código do produto<input data-fiscal-field="sku" maxlength="40" required></label>
+        <label>Origem (0 a 8)<input data-fiscal-field="origem" maxlength="1" inputmode="numeric" pattern="[0-8]" required></label>
+        <label>GTIN<input data-fiscal-field="gtin" maxlength="14" placeholder="Código ou SEM GTIN" required></label>
+        <label>Unidade comercial<input data-fiscal-field="unidade" maxlength="6" required></label>
+        <label>CEST (opcional)<input data-fiscal-field="cest" maxlength="7" inputmode="numeric" pattern="[0-9]{7}"></label>
+      </div>
+      <button class="secondary" type="button" data-remove-fiscal-row>Remover produto</button>
+    </div>
+  </template>
+  <template id="fiscal-aliquotas_por_mes-template">
+    <div class="fiscal-table-row">
+      <div class="fields">
+        <label>Mês da alíquota<input data-fiscal-field="mes" type="month" placeholder="AAAA-MM" required></label>
+        <label>IBS (%)<input data-fiscal-field="IBS" maxlength="8" inputmode="decimal" required></label>
+        <label>CBS (%)<input data-fiscal-field="CBS" maxlength="8" inputmode="decimal" required></label>
+      </div>
+      <button class="secondary" type="button" data-remove-fiscal-row>Remover mês</button>
+    </div>
+  </template>
 
   <dialog id="quote-product-dialog" aria-labelledby="quote-product-title">
     <header class="card-heading">
@@ -583,15 +838,37 @@
     <div id="quote-product-table" class="table-wrap"></div>
   </dialog>
 
+  <dialog id="accounts-dialog">
+    <header class="card-heading"><h2>Usuários e permissões</h2><form method="dialog"><button>Fechar</button></form></header>
+    <form id="account-create" class="card">
+      <h3>Novo usuário básico</h3>
+      <label>Usuário<input name="username" required maxlength="48" autocomplete="off"></label>
+      <label>Senha inicial<input name="password" type="password" required minlength="8" maxlength="128" autocomplete="new-password"></label>
+      <button type="submit">Criar usuário</button><p class="notice" hidden></p>
+    </form>
+    <form id="account-edit" class="card" hidden>
+      <h3>Permissões por setor</h3>
+      <label>Usuário<select name="account"></select></label>
+      <label><input type="checkbox" value="faturamento"> Finanças e faturamento</label>
+      <label><input type="checkbox" value="fiscal"> Documentos e emissão fiscal</label>
+      <label><input type="checkbox" value="comissoes"> Gestão de comissões</label>
+      <button type="submit">Salvar permissões</button>
+      <label>Nova senha<input name="replacement" type="password" maxlength="128" autocomplete="new-password"></label>
+      <button type="button" data-account-action="password">Redefinir senha</button>
+      <button type="button" data-account-action="logout">Encerrar sessões</button>
+      <button type="button" id="account-status">Desativar usuário</button><p class="notice" hidden></p>
+    </form>
+    <button type="button" id="audit-open">Consultar últimas operações</button>
+    <div id="audit-list" aria-live="polite"></div>
+  </dialog>
   <dialog id="network-dialog" aria-labelledby="network-title">
     <header class="card-heading">
       <h2 id="network-title">Acesso na rede</h2>
       <form method="dialog"><button class="secondary">Fechar</button></form>
     </header>
-    <p>No outro computador, conectado à rede da loja, abra o endereço e informe o código.</p>
+    <p>No outro computador, conectado à rede da loja, abra o endereço e entre com seu usuário e senha.</p>
     <dl class="facts network-facts">
       <div><dt>Endereço</dt><dd><a id="network-url"></a></dd></div>
-      <div><dt>Código de acesso</dt><dd><code id="network-code"></code></dd></div>
     </dl>
   </dialog>
 
@@ -611,22 +888,41 @@
   <dialog id="sale-dialog" aria-labelledby="sale-title">
     <div class="card-heading"><h2 id="sale-title">Detalhes da venda</h2><form method="dialog"><button class="secondary">Fechar</button></form></div>
     <p id="sale-info"></p>
+    <p id="sale-fiscal-source" hidden></p>
     <div id="sale-lines" class="table-wrap"></div>
+    <details id="sale-cancellation" hidden>
+      <summary>Cancelar venda</summary>
+      <form id="sale-cancel-form">
+        <p>Os itens voltarão ao estoque e a comissão em aberto será estornada. Se houve pagamento, trate a devolução pelo meio usado na venda.</p>
+        <label>Motivo do cancelamento<textarea name="reason" rows="2" maxlength="200" required></textarea></label>
+        <button type="submit">Confirmar cancelamento</button>
+        <p class="notice" role="status" hidden></p>
+      </form>
+    </details>
+    <p id="sale-cancelled" role="status" hidden></p>
     <details class="fiscal-panel">
       <summary>Notas fiscais da venda</summary>
       <form class="fiscal-issue" id="sale-issue">
         <label>CPF na nota (opcional)<input name="cpf" maxlength="14"></label>
+        <label data-pix hidden>Tipo de Pix
+          <select name="pix_type" disabled>
+            <option value="">Selecione</option>
+            <option value="static">Chave Pix ou QR Code fixo</option>
+            <option value="dynamic">QR Code gerado para a venda</option>
+          </select>
+        </label>
         <div class="fields" data-electronic>
-          <label>Integração do pagamento<select name="integration"><option value="">Selecione</option><option value="1">Integrado ao sistema</option><option value="2">Terminal ou aplicativo separado</option></select></label>
-          <label>CNPJ da credenciadora<input name="acquirer" maxlength="14"></label>
-          <label>Código da bandeira<input name="brand" maxlength="2"></label>
-          <label>Autorização da transação<input name="authorization" maxlength="128"></label>
+          <label>Integração do pagamento<select name="integration"><option value="">Selecione</option><option value="1">Integrado ao sistema (TEF ou integração automática)</option><option value="2">Maquininha ou aplicativo separado</option></select></label>
+          <label>CNPJ da instituição de pagamento<input name="acquirer" maxlength="18"></label>
+          <label data-card-brand>Código da bandeira (opcional)<input name="brand" maxlength="2" inputmode="numeric" pattern="[0-9]{2}"></label>
+          <label><span data-authorization-label>Código de autorização do cartão</span><input name="authorization" maxlength="128"></label>
         </div>
         <label data-other>Descrição do pagamento<input name="payment_description" maxlength="60"></label>
         <p class="issue-status" role="status"></p>
         <div class="actions">
           <button type="submit">Emitir NFC-e</button>
           <button type="button" class="secondary" data-consult>Consultar envio</button>
+          <a class="button secondary" href="#fiscal">Certificado A1</a>
         </div>
         <p class="notice" role="status" hidden></p>
       </form>

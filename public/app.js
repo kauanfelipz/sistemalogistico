@@ -7,6 +7,8 @@ const salesQuoteForm = $("#sales-quote-form");
 const quoteProductDialog = $("#quote-product-dialog");
 const orderStageForm = $("#order-stage-form");
 const searchForm = $("#order-search");
+const certificateForm = $("#certificate-form");
+const fiscalTransactionFilters = $("#fiscal-transaction-filters");
 const productForm = $("#product-form");
 const itemForm = $("#sale-item-form");
 const saleForm = $("#sale-form");
@@ -110,6 +112,7 @@ async function api(path, method = "GET", body) {
     options.body = JSON.stringify(body);
   }
   const response = await fetch("/api" + path, options);
+  if (response.status === 401) location.replace("/login");
   const result = await response.json();
   if (!response.ok) {
     const error = new Error(result.error);
@@ -155,6 +158,7 @@ function renderFiscalDocuments(form, documents) {
           renderFiscalDocuments(form, updated);
           notice(form, "XML desvinculado.");
         }
+        refreshFiscalTransactions();
       } catch (error) {
         if (form.dataset.path === path) notice(form, error.message, true);
       } finally {
@@ -194,6 +198,217 @@ function displayEmission(form, info) {
   $("[data-consult]", form).hidden = !["pendente", "ausente"].includes(state);
 }
 
+function renderFiscalConfiguration(config) {
+  const { certificate, issuer } = config;
+  $("#fiscal-issuer").textContent = issuer.razao_social || "—";
+  $("#fiscal-cnpj").textContent = issuer.cnpj || "—";
+  $("#fiscal-environment").textContent = { producao: "Produção", homologacao: "Homologação" }[config.environment] || "—";
+  $("#certificate-expiry").textContent = certificate.expires_at ? time.format(new Date(certificate.expires_at)) : "—";
+  const status = $("#certificate-status");
+  status.textContent = certificate.message;
+  status.classList.toggle("error", !["vencendo", "valido"].includes(certificate.state));
+  status.classList.toggle("fiscal-expiring", certificate.state === "vencendo");
+  $("#fiscal-setup-actions").hidden = !config.can_edit;
+  const help = $("#certificate-upload-help");
+  help.hidden = config.can_upload;
+  help.textContent = config.local ? (config.can_edit ? "Salve o emitente em Configurar emissão para liberar o envio do certificado."
+    : "O administrador precisa cadastrar o emitente para liberar o envio do certificado.")
+    : "Para trocar o certificado, abra o sistema no próprio computador que executa a loja.";
+  certificateForm.hidden = !config.can_upload;
+  $("fieldset", certificateForm).disabled = !config.can_upload;
+}
+
+let fiscalRequest = 0;
+
+async function loadFiscalConfiguration(version) {
+  const request = ++fiscalRequest;
+  $("fieldset", certificateForm).disabled = true;
+  const config = await api("/fiscal/certificado");
+  if (version === routeVersion && request === fiscalRequest) renderFiscalConfiguration(config);
+}
+
+let fiscalTransactionRequest = 0;
+let fiscalTransactionPage = 1;
+let fiscalTransactionQuery = {};
+
+async function loadFiscalTransactions(page = fiscalTransactionPage, filters = fiscalTransactionQuery) {
+  const section = $("#fiscal-transactions");
+  const version = routeVersion;
+  const request = ++fiscalTransactionRequest;
+  const query = new URLSearchParams(filters);
+  query.set("page", page);
+  const previous = $("#fiscal-transaction-prev");
+  const next = $("#fiscal-transaction-next");
+  previous.disabled = next.disabled = true;
+  notice(section, "Carregando transações…");
+  try {
+    const { entries, environment, more } = await api("/fiscal/transacoes?" + query);
+    if (version !== routeVersion || request !== fiscalTransactionRequest) return;
+    if (!entries.length && page > 1) {
+      return loadFiscalTransactions(1, filters);
+    }
+    fiscalTransactionPage = page;
+    fiscalTransactionQuery = filters;
+    const environmentLabel = $("#fiscal-transactions-environment");
+    environmentLabel.hidden = !environment;
+    environmentLabel.textContent = environment === "1"
+      ? "Situação fiscal em produção" : "Situação fiscal em homologação";
+    const states = {
+      nova: "Sem emissão", autorizada: "Autorizada", vinculada: "XML vinculado", pendente: "Aguardando retorno",
+      rejeitada: "Rejeitada", ausente: "Envio não localizado", cancelada: "OS cancelada",
+      venda_cancelada: "Venda cancelada",
+      classificar: "Classificar itens da OS", informar_servico: "Informar o valor do serviço", configurar: "Configuração pendente",
+    };
+    renderTable($("#fiscal-transaction-table"), ["Transação", "Data", "Valor", "Situação fiscal", "Ação"], entries.map(entry => {
+      const sale = entry.model === "65";
+      const reference = sale ? "Venda " + entry.id + " · NFC-e" : "OS " + orderNumber(entry.id) + " · NFS-e";
+      const description = sale ? entry.items : [entry.customer, entry.service || entry.equipment].filter(Boolean).join(" · ");
+      const title = node("span", reference);
+      if (description) title.append(node("small", description.length > 150 ? description.slice(0, 149) + "…" : description, "commission-note"));
+      const state = node("span", states[entry.state] || entry.state);
+      const other = entry.note_environments.filter(value => value !== environment);
+      if (other.length) {
+        const labels = other.map(value => value === "1" ? "Produção" : "Homologação");
+        state.append(node("small", "XML em " + labels.join(" e "), "commission-note"));
+      }
+      const amount = node("span", entry.amount_cents > 0 || sale ? price(entry.amount_cents) : "—");
+      if (!sale && entry.amount_cents > 0) amount.append(node("small", "Serviços brutos", "commission-note"));
+      const action = sale ? button(entry.cancelled_at ? "Detalhes" : "Abrir NFC-e", () => showSale(entry.id, true))
+        : link("Abrir NFS-e", "#ordens/" + entry.id + "/fiscal");
+      return [title, dateText(entry.occurred_at.slice(0, 10)), amount, state, action];
+    }), "Nenhuma transação encontrada.");
+    $("#fiscal-transaction-pages").hidden = page === 1 && !more;
+    $("#fiscal-transaction-page").textContent = "Página " + page;
+    previous.disabled = page === 1;
+    next.disabled = !more;
+    notice(section);
+  } catch (error) {
+    if (version === routeVersion && request === fiscalTransactionRequest) notice(section, error.message, true);
+  }
+}
+
+function refreshFiscalTransactions() {
+  if (!$("#fiscal").hidden) void loadFiscalTransactions();
+}
+
+function readCertificateFile(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.addEventListener("load", () => resolve(reader.result.split(",", 2)[1]));
+    reader.addEventListener("error", () => reject(new Error("Não foi possível ler o arquivo. Selecione-o novamente.")));
+    reader.readAsDataURL(file);
+  });
+}
+
+function addFiscalSetupRow(group, values = {}) {
+  const template = $("#fiscal-" + group.dataset.fiscalRows + "-template");
+  const row = template.content.firstElementChild.cloneNode(true);
+  row.querySelectorAll("[data-fiscal-field]").forEach(field => {
+    field.value = values[field.dataset.fiscalField] ?? "";
+  });
+  $("[data-remove-fiscal-row]", row).addEventListener("click", () => {
+    row.remove();
+    $("[data-add-fiscal-row]", group).focus();
+  });
+  $("[data-fiscal-row-list]", group).append(row);
+  return row;
+}
+
+function initFiscalSetup() {
+  const dialog = $("#fiscal-setup-dialog");
+  const form = $("#fiscal-setup-form");
+  const loading = $("#fiscal-setup-loading");
+  const groups = Array.from(form.querySelectorAll("[data-fiscal-rows]"));
+  const fields = Array.from(form.querySelectorAll("[name]"));
+  let edit;
+  let opening = 0;
+
+  for (const group of groups) {
+    $("[data-add-fiscal-row]", group).addEventListener("click", () => $("input", addFiscalSetupRow(group)).focus());
+  }
+  form.addEventListener("invalid", event => {
+    const section = event.target.closest("details");
+    if (section) section.open = true;
+  }, true);
+  $("#open-fiscal-setup").addEventListener("click", async () => {
+    const request = ++opening;
+    form.hidden = true;
+    loading.textContent = "Carregando configuração…";
+    loading.classList.remove("error");
+    loading.hidden = false;
+    dialog.showModal();
+    try {
+      const result = await api("/fiscal/configuracao");
+      if (request !== opening || !dialog.open) return;
+      edit = result;
+      form.elements.namedItem("nfse.leiaute").replaceChildren(...edit.layouts.map(layout => new Option(layout, layout)));
+      for (const field of fields) {
+        const value = field.name.split(".").reduce((section, key) => section?.[key], edit.settings);
+        if (field.type === "checkbox") field.checked = value === true;
+        else field.value = value ?? "";
+      }
+      for (const group of groups) {
+        $("[data-fiscal-row-list]", group).replaceChildren();
+        for (const row of edit.settings.nfce[group.dataset.fiscalRows]) addFiscalSetupRow(group, row);
+      }
+      form.querySelectorAll("details").forEach(section => { section.open = false; });
+      notice(form);
+      loading.hidden = true;
+      form.hidden = false;
+      form.elements.ambiente.focus();
+    } catch (error) {
+      if (request !== opening || !dialog.open) return;
+      loading.classList.add("error");
+      loading.textContent = error.message;
+    }
+  });
+
+  handleSubmit(form, async () => {
+    const settings = {};
+    for (const field of fields) {
+      const keys = field.name.split(".");
+      const name = keys.pop();
+      const section = keys.reduce((parent, key) => (parent[key] ??= {}), settings);
+      section[name] = field.type === "checkbox" ? field.checked : field.value;
+    }
+    for (const group of groups) {
+      settings.nfce[group.dataset.fiscalRows] = Array.from($("[data-fiscal-row-list]", group).children, row =>
+        Object.fromEntries(Array.from(row.querySelectorAll("[data-fiscal-field]"), field => [field.dataset.fiscalField, field.value])));
+    }
+    const confirmProduction = settings.ambiente === "producao" && edit.settings.ambiente !== "producao";
+    if (confirmProduction && !confirm("Alterar o ambiente para produção? As notas emitidas nesse ambiente têm validade fiscal.")) return;
+    const request = opening;
+    const fiscal = await api("/fiscal/configuracao", "PUT", { revision: edit.revision, settings, confirm_production: confirmProduction });
+    ++fiscalRequest;
+    if (request === opening && dialog.open) dialog.close();
+    if (!$("#fiscal").hidden) {
+      renderFiscalConfiguration(fiscal);
+      refreshFiscalTransactions();
+      const saved = $("#fiscal-setup-saved");
+      saved.textContent = "Configuração fiscal salva.";
+      saved.hidden = false;
+    }
+  });
+}
+
+function syncSalePaymentFields(form) {
+  const { pix_type, integration, acquirer, brand, authorization } = form.elements;
+  const pix = form.dataset.payment === "Pix";
+  const card = ["Cartão de débito", "Cartão de crédito"].includes(form.dataset.payment);
+  const electronic = card || (pix && pix_type.value === "dynamic");
+  $("[data-pix]", form).hidden = !pix;
+  pix_type.disabled = !pix;
+  pix_type.required = pix;
+  $("[data-electronic]", form).hidden = !electronic;
+  for (const field of [integration, acquirer, authorization]) field.disabled = !electronic;
+  integration.required = electronic;
+  acquirer.required = electronic && integration.value === "1";
+  authorization.required = electronic && (pix || integration.value === "1");
+  $("[data-card-brand]", form).hidden = !card;
+  brand.disabled = !card;
+  $("[data-authorization-label]", form).textContent = pix ? "ID EndToEnd do Pix (E2E)" : "Código de autorização do cartão";
+}
+
 function openEmission(form, record, path) {
   form.reset();
   form.dataset.path = path;
@@ -206,8 +421,8 @@ function openEmission(form, record, path) {
     form.elements.competence.value = today();
     form.elements.service_amount.value = doc.discount_cents || doc.pix_price_cents != null ? "" : decimalText(gross, 2);
   } else {
-    $("[data-electronic]", form).hidden = !["Pix", "Cartão de débito", "Cartão de crédito"].includes(record.payment);
-    form.elements.integration.required = !$("[data-electronic]", form).hidden;
+    form.dataset.payment = record.payment;
+    syncSalePaymentFields(form);
     $("[data-other]", form).hidden = record.payment !== "Outro";
   }
   displayEmission(form, record.emission);
@@ -239,6 +454,7 @@ async function transmitFiscal(form, action) {
   notice(form, "Aguardando retorno da autoridade fiscal…");
   try {
     const result = await api(path + "/" + action, "POST", input);
+    refreshFiscalTransactions();
     if (form.dataset.path !== path) return;
     displayEmission(form, { ...result, environment: input.environment });
     const documents = form.nextElementSibling;
@@ -412,7 +628,7 @@ function renderOrderStatus(order) {
   syncOrderButtons();
 }
 
-function renderOrder(order) {
+function renderOrder(order, fromFiscal = false) {
   activeOrder = order;
   $("#order-title").textContent = "OS " + orderNumber(order.id);
   $("#order-detail-subtitle").textContent = order.equipment + " · " + order.customer;
@@ -461,6 +677,14 @@ function renderOrder(order) {
   notice(workForm);
   $("#orders-list").hidden = true;
   $("#order-detail").hidden = false;
+  const back = $("#order-detail-back");
+  back.href = fromFiscal ? "#fiscal" : "#ordens";
+  back.textContent = fromFiscal ? "Voltar ao histórico fiscal" : "Voltar às ordens";
+  if (fromFiscal) {
+    const notes = $("#order-notes-panel");
+    notes.open = true;
+    $("summary", notes).focus();
+  }
 }
 
 function renderQuoteAction(order) {
@@ -830,18 +1054,27 @@ function renderCart() {
   }), "Adicione produtos à venda.");
 }
 
-async function showSale(id) {
+let saleDetailRequest = 0;
+const saleCancelForm = $("#sale-cancel-form");
+
+async function showSale(id, showNotes = false) {
   const version = routeVersion;
+  const request = ++saleDetailRequest;
   try {
     const sale = await api("/sales/" + id);
-    if (version !== routeVersion) return;
+    if (version !== routeVersion || request !== saleDetailRequest) return;
     $("#sale-title").textContent = "Venda " + sale.id;
-    const info = [time.format(new Date(sale.sold_at)), sale.payment, price(sale.total_cents)];
+    const info = [sale.cancelled_at && "Cancelada", time.format(new Date(sale.sold_at)), sale.payment, price(sale.total_cents)].filter(Boolean);
     if (sale.discount_cents) info.push("Desconto na venda " + price(sale.discount_cents));
-    if (sale.seller) info.push(sale.seller, "Comissão " + price(sale.commission_cents));
+    if (sale.seller && can("comissoes")) info.push(sale.seller, "Comissão " + price(sale.commission_cents));
     $("#sale-info").textContent = info.join(" · ");
+    const fiscalSource = $("#sale-fiscal-source");
+    fiscalSource.hidden = !sale.emission || Boolean(sale.cancelled_at);
+    fiscalSource.textContent = sale.uses_current_fiscal_codes
+      ? "Os códigos abaixo vêm do cadastro atual dos produtos e serão consultados novamente ao emitir."
+      : "Os códigos abaixo foram registrados na venda. Consulte o XML para ver os dados da nota.";
     const headings = ["Produto", "Qtd.", "Valor unitário", "Total do item"];
-    if (sale.seller) headings.push("Comissão");
+    if (sale.seller && can("comissoes")) headings.push("Comissão");
     renderTable($("#sale-lines"), headings, sale.lines.map((item) => {
       const unit = node("span", price(item.price_cents));
       if (item.catalog_price_cents > item.price_cents) {
@@ -855,28 +1088,46 @@ async function showSale(id) {
       if (details.length) product.append(node("small", details.join(" · "), "commission-note"));
       const row = [product, item.quantity, unit,
         price(item.price_cents * item.quantity - item.discount_cents)];
-      if (sale.seller) row.push(item.voided_at ? "Estornada" : item.rate + "% · " + price(item.commission_cents));
+      if (sale.seller && can("comissoes")) row.push(item.voided_at ? "Estornada" : item.rate + "% · " + price(item.commission_cents));
       return row;
     }));
     openEmission($("#sale-issue"), sale, "/sales/" + id + "/fiscal");
     openFiscalDocuments($("#sale-fiscal-form"), "/sales/" + id + "/fiscal", sale.fiscal_documents);
+    if (sale.cancelled_at) $(".actions", $("#sale-fiscal-form")).hidden = true;
+    $("#sale-fiscal-form").closest("details").open = showNotes;
+    const cancellation = $("#sale-cancellation");
+    cancellation.hidden = !can("faturamento") || Boolean(sale.cancelled_at);
+    cancellation.open = false;
+    saleCancelForm.reset();
+    saleCancelForm.dataset.saleId = sale.id;
+    saleCancelForm.dataset.showNotes = showNotes ? "yes" : "";
+    notice(saleCancelForm);
+    const cancelled = $("#sale-cancelled");
+    cancelled.hidden = !sale.cancelled_at;
+    if (sale.cancelled_at) {
+      cancelled.textContent = ["Cancelada em " + time.format(new Date(sale.cancelled_at)),
+        sale.cancelled_by, sale.cancel_reason].join(" · ");
+    }
     if (!$("#sale-dialog").open) $("#sale-dialog").showModal();
   } catch (error) {
-    if (version === routeVersion) notice(saleForm, error.message, true);
+    if (version === routeVersion && request === saleDetailRequest) {
+      notice(showNotes ? $("#fiscal-transactions") : saleForm, error.message, true);
+    }
   }
 }
 
 async function loadSales(version = routeVersion) {
   const sales = await api("/sales");
   if (version !== routeVersion) return;
-  renderTable($("#sales-table"), ["Venda", "Data", "Vendedor", "Total", "Ação"],
+  renderTable($("#sales-table"), ["Venda", "Data", "Vendedor", "Total", "Situação", "Ação"],
     sales.map((sale) => [
       sale.id, time.format(new Date(sale.sold_at)), sale.seller || "—", price(sale.total_cents),
-      button("Detalhes", () => showSale(sale.id)),
+      sale.cancelled_at ? "Cancelada" : "Registrada", button("Detalhes", () => showSale(sale.id)),
     ]), "Nenhuma venda registrada.");
 }
 
 async function loadSellers(version = routeVersion) {
+  if (!can("comissoes")) return [];
   const sellers = await api("/sellers");
   if (version !== routeVersion) return [];
   const select = saleForm.elements.seller_id;
@@ -1338,8 +1589,14 @@ function initSalesQuotes() {
 async function route() {
   const version = ++routeVersion;
   const [view, id, detail] = location.hash.slice(1).split("/");
+  if ((["comissoes", "faturamento", "fiscal"].includes(view) && !can(view)) || (view === "entradas" && !can("fiscal"))) {
+    location.replace("#recepcao");
+    return;
+  }
   if (quoteProductDialog.open) quoteProductDialog.close();
-  const screen = ["clientes", "ordens", "produtos", "vendas", "comissoes", "faturamento"].includes(view)
+  if ($("#sale-dialog").open) $("#sale-dialog").close();
+  if ($("#incoming-dialog").open) $("#incoming-dialog").close();
+  const screen = ["clientes", "ordens", "produtos", "entradas", "vendas", "comissoes", "faturamento", "fiscal"].includes(view)
     && document.getElementById(view) ? view : "recepcao";
   document.querySelectorAll(".screen").forEach((section) => { section.hidden = section.id !== screen; });
   document.querySelectorAll("nav a").forEach((anchor) => {
@@ -1347,6 +1604,12 @@ async function route() {
     else anchor.removeAttribute("aria-current");
   });
   $("#boot-error").hidden = true;
+  if (screen !== "fiscal") {
+    if ($("#fiscal-setup-dialog").open) $("#fiscal-setup-dialog").close();
+    $("#fiscal-setup-saved").hidden = true;
+    certificateForm.reset();
+    notice(certificateForm);
+  }
   if (screen === "ordens") {
     activeOrder = null;
     $("#order-stage-overview").hidden = Boolean(id);
@@ -1380,11 +1643,13 @@ async function route() {
       await loadCustomers(id, version);
     } else if (screen === "ordens" && id) {
       const order = await api("/orders/" + encodeURIComponent(id));
-      if (version === routeVersion) renderOrder(order);
+      if (version === routeVersion) renderOrder(order, detail === "fiscal" && can("fiscal"));
     } else if (screen === "ordens") {
       await renderOrders(version);
     } else if (screen === "produtos") {
       await loadProducts(version);
+    } else if (screen === "entradas") {
+      await incoming.load(version);
     } else if (isSalesQuote) {
       await loadSalesQuotes(detail, version);
     } else if (screen === "vendas") {
@@ -1393,6 +1658,8 @@ async function route() {
       await loadCommissions(id, version);
     } else if (screen === "faturamento") {
       await billing.load(version);
+    } else if (screen === "fiscal") {
+      await Promise.all([loadFiscalConfiguration(version), loadFiscalTransactions()]);
     }
   } catch (error) {
     if (version !== routeVersion) return;
@@ -1405,7 +1672,109 @@ async function route() {
   }
 }
 
+function can(sector) {
+  return config.user.permissions.includes(sector);
+}
+
+function initAccounts() {
+  const dialog = $("#accounts-dialog");
+  const edit = $("#account-edit");
+  const create = $("#account-create");
+  const select = edit.elements.account;
+  const checks = [...edit.querySelectorAll("input[type=checkbox]")];
+  let accounts = [];
+  function selectAccount() {
+    const account = accounts.find(entry => String(entry.id) === select.value);
+    edit.elements.replacement.value = "";
+    const toggle = $("#account-status");
+    toggle.dataset.accountAction = account?.disabled ? "enable" : "disable";
+    toggle.textContent = account?.disabled ? "Reativar usuário" : "Desativar usuário";
+    for (const box of checks) box.checked = account?.permissions.split(" ").includes(box.value) || false;
+  }
+  function show(list, selected) {
+    accounts = list;
+    select.replaceChildren(...list.map(entry => new Option(entry.username + (entry.disabled ? " (desativado)" : ""), entry.id)));
+    if (selected) select.value = selected;
+    edit.hidden = !list.length;
+    selectAccount();
+  }
+  edit.addEventListener("click", async event => {
+    const action = event.target.closest("button")?.dataset.accountAction;
+    if (!action) return;
+    const id = Number(select.value);
+    const payload = {id, action};
+    if (action === "password") payload.password = edit.elements.replacement.value;
+    try {
+      show(await api("/accounts", "PUT", payload), id);
+      notice(edit, "Conta atualizada.");
+    } catch (error) { notice(edit, error.message, true); }
+  });
+  $("#audit-open").addEventListener("click", async () => {
+    const list = $("#audit-list");
+    try {
+      const records = await api("/accounts/audit");
+      list.replaceChildren(...records.map(row => node("p",
+        [row.occurred_at + " UTC", row.actor, row.action, row.target, row.result].filter(Boolean).join(" · "))));
+      if (!records.length) list.textContent = "Nenhuma operação registrada.";
+    } catch (error) { list.textContent = error.message; }
+  });
+  select.addEventListener("change", selectAccount);
+  $("#accounts-open").hidden = false;
+  $("#accounts-open").addEventListener("click", async () => {
+    dialog.showModal();
+    try { show(await api("/accounts")); }
+    catch (error) { notice(create, error.message, true); }
+  });
+  handleSubmit(create, async () => {
+    const list = await api("/accounts", "POST", Object.fromEntries(new FormData(create)));
+    show(list, list.find(entry => entry.username === create.elements.username.value)?.id);
+    create.reset();
+    notice(create, "Usuário criado com acesso básico.");
+  });
+  handleSubmit(edit, async () => {
+    const id = Number(select.value);
+    show(await api("/accounts", "PUT", {id, permissions: checks.filter(box => box.checked).map(box => box.value)}), id);
+    notice(edit, "Permissões salvas.");
+  });
+}
+
 function init() {
+  if (config.user.admin) initAccounts();
+  if (config.user.admin) initFiscalSetup();
+  for (const sector of ["comissoes", "faturamento", "fiscal"]) {
+    if (!can(sector)) document.querySelectorAll('a[href="#' + sector + '"]').forEach(a => a.hidden = true);
+  }
+  $(".sale-seller").hidden = !can("comissoes");
+  if (!can("fiscal")) document.querySelectorAll(".fiscal-issue").forEach(form => form.closest("details").hidden = true);
+  if (can("fiscal")) incoming.init();
+  else $('nav a[href="#entradas"]').hidden = true;
+
+  fiscalTransactionFilters.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void loadFiscalTransactions(1, values(fiscalTransactionFilters));
+  });
+  $("#fiscal-transaction-prev").addEventListener("click", () => loadFiscalTransactions(fiscalTransactionPage - 1));
+  $("#fiscal-transaction-next").addEventListener("click", () => loadFiscalTransactions(fiscalTransactionPage + 1));
+
+  handleSubmit(certificateForm, async ({ certificate, password }) => {
+    certificateForm.elements.password.value = "";
+    if (!/\.(pfx|p12)$/i.test(certificate.name) || !certificate.size || certificate.size > 1024 * 1024) {
+      throw new Error("Selecione um arquivo .pfx ou .p12 de até 1 MB.");
+    }
+    notice(certificateForm, "Validando o certificado…");
+    const pfx = await readCertificateFile(certificate);
+    const config = await api("/fiscal/certificado", "POST", { pfx, password });
+    ++fiscalRequest;
+    certificateForm.reset();
+    if (!$("#fiscal").hidden) {
+      renderFiscalConfiguration(config);
+      notice(certificateForm, "Certificado salvo para as próximas emissões e consultas.");
+    }
+  });
+  const saleIssue = $("#sale-issue");
+  for (const field of [saleIssue.elements.integration, saleIssue.elements.pix_type]) {
+    field.addEventListener("change", () => syncSalePaymentFields(saleIssue));
+  }
   for (const form of document.querySelectorAll(".fiscal-issue")) {
     form.addEventListener("submit", (event) => {
       event.preventDefault();
@@ -1424,6 +1793,7 @@ function init() {
           renderFiscalDocuments(form, notes);
           notice(form, "XML vinculado.");
         }
+        refreshFiscalTransactions();
       } catch (error) {
         if (form.dataset.path === path) throw error;
       }
@@ -1446,10 +1816,10 @@ function init() {
     const address = $("#network-url");
     address.href = config.network.url;
     address.textContent = config.network.url;
-    $("#network-code").textContent = config.network.code;
     $("#show-network").hidden = false;
     $("#show-network").addEventListener("click", () => $("#network-dialog").showModal());
-  } else if (config.network?.remote) {
+  }
+  {
     $("#leave-network").hidden = false;
     $("#leave-network").addEventListener("click", async () => {
       try {
@@ -1632,6 +2002,19 @@ function init() {
 
   saleForm.elements.seller_id.addEventListener("change", renderCart);
   saleForm.elements.discount.addEventListener("input", renderSaleTotals);
+  handleSubmit(saleCancelForm, async ({reason}) => {
+    const id = saleCancelForm.dataset.saleId;
+    const showNotes = saleCancelForm.dataset.showNotes === "yes";
+    const request = saleDetailRequest;
+    const version = routeVersion;
+    await api("/sales/" + id + "/cancelar", "POST", {reason});
+    if (version !== routeVersion) return;
+    if (request === saleDetailRequest && $("#sale-dialog").open) await showSale(id, showNotes);
+    refreshFiscalTransactions();
+    await Promise.all([loadSales(version), loadProducts(version)]).catch(() => {
+      notice(showNotes ? $("#fiscal-transactions") : saleForm, "Venda cancelada. Reabra a tela para atualizar as listas.");
+    });
+  });
   itemForm.addEventListener("submit", (event) => {
     event.preventDefault();
     if (saleForm.dataset.saving === "yes") return;
@@ -1829,6 +2212,275 @@ function init() {
   route();
 }
 
+const incoming = (() => {
+  const view = $("#entradas");
+  const dialog = $("#incoming-dialog");
+  const receiptForm = $("#incoming-receive-form");
+  const lines = $("#incoming-lines");
+  const notesPanel = $("#incoming-notes-title").closest("section");
+  const syncButton = $("#incoming-sync");
+  const keyForm = $("#incoming-key-search");
+  const syncPanel = syncButton.closest("section");
+  const xmlForm = $("#incoming-xml");
+  let catalog = new Map();
+  let note;
+  let movementKey;
+  let loading = 0;
+  let opening = 0;
+  let syncTimer;
+  let issuer;
+  let retryAt = 0;
+  let syncing = false;
+
+  function showSyncState() {
+    clearTimeout(syncTimer);
+    const remaining = retryAt * 1000 - Date.now();
+    const wait = $("#incoming-sync-wait");
+    syncButton.disabled = !issuer || syncing || remaining > 0;
+    $("button[type=submit]", keyForm).disabled = syncButton.disabled;
+    view.querySelectorAll("[data-incoming-query-key]").forEach(control => { control.disabled = syncButton.disabled; });
+    wait.hidden = remaining <= 0;
+    if (remaining > 0) {
+      wait.textContent = "Próxima consulta em " + time.format(new Date(retryAt * 1000)) + ".";
+      syncTimer = setTimeout(showSyncState, remaining);
+    }
+  }
+
+  async function load(version = routeVersion, showLastQuery = true) {
+    const request = ++loading;
+    const query = new URLSearchParams(values($("#incoming-search")));
+    const result = await api("/entradas?" + query);
+    if (version !== routeVersion || request !== loading) return;
+    issuer = result.destination;
+    retryAt = result.retry_at;
+    $("#incoming-issuer").textContent = issuer ? "CNPJ consultado " + issuer
+      : "Cadastre o CNPJ do emitente em Fiscal para consultar e importar XML.";
+    $("button[type=submit]", xmlForm).disabled = !issuer;
+    const last = $("#incoming-last-query");
+    last.hidden = !result.last_query;
+    if (result.last_query) {
+      last.textContent = "Última consulta em " + time.format(new Date(result.last_query.checked_at * 1000)) + ".";
+      if (showLastQuery && !syncing) notice(syncPanel, result.last_query.message, result.last_query.failed);
+    }
+    const states = { resumo: "Somente resumo", disponivel: "XML disponível", cancelada: "Cancelada", denegada: "Denegada" };
+    renderTable($("#incoming-notes-table"), ["Fornecedor", "NF-e", "Emissão", "Valor da nota", "Situação", "Ação"], result.notes.map(entry => {
+      const supplier = node("span", entry.supplier);
+      supplier.append(node("small", entry.supplier_doc, "commission-note"));
+      const number = node("span", entry.number);
+      number.append(node("small", entry.access_key, "commission-note"));
+      const state = entry.receipt_id ? ["Entrada lançada", entry.fiscal_state !== "disponivel" && states[entry.fiscal_state]].filter(Boolean).join(" · ")
+        : entry.fiscal_state === "disponivel" ? (entry.verified ? "Verificada na SEFAZ" : "XML importado · A confirmar") : states[entry.fiscal_state];
+      let action = "—";
+      if (entry.receipt_id) action = button("Ver entrada", () => openReceipt(entry.receipt_id));
+      else if (entry.fiscal_state === "disponivel" && !entry.verified) action = button("Verificar na SEFAZ", () => querySupplier(entry.access_key));
+      else if (entry.fiscal_state === "disponivel") action = button("Conferir itens", () => openNote(entry.id));
+      else if (entry.has_xml) action = link("Baixar XML", "/api/entradas/notas/" + entry.id + "/xml");
+      else if (entry.fiscal_state === "resumo") {
+        action = button("Consultar XML", () => querySupplier(entry.access_key));
+        action.dataset.incomingQueryKey = "";
+      }
+      return [supplier, number, dateText(entry.issued_on), entry.amount_cents == null ? "—" : price(entry.amount_cents), state, action];
+    }), "Nenhuma NF-e encontrada.");
+    renderTable($("#incoming-receipts-table"), ["Entrada", "Fornecedor", "Data", "Unidades", "Custo registrado", "Ação"], result.receipts.map(entry => {
+      const reference = node("span", "Entrada " + entry.id);
+      reference.append(node("small", entry.access_key ? "Com chave de NF-e" : "Lançamento manual", "commission-note"));
+      const cost = node("span", entry.known_cost_cents == null ? "—" : price(entry.known_cost_cents));
+      if (entry.items_without_cost) cost.append(node("small", entry.items_without_cost + " item(ns) sem custo", "commission-note"));
+      return [reference, entry.supplier, dateText(entry.received_on), entry.quantity, cost,
+        button("Ver itens", () => openReceipt(entry.id))];
+    }), "Nenhuma entrada lançada.");
+    showSyncState();
+  }
+
+  function updateLine(row) {
+    const action = $("[data-incoming-action]", row).value;
+    const existing = action === "existing", fresh = action === "new", skipped = action === "skip";
+    row.querySelectorAll("[data-incoming-existing]").forEach(field => { field.hidden = !existing; });
+    row.querySelectorAll("[data-incoming-new]").forEach(field => { field.hidden = !fresh; });
+    row.querySelectorAll("[data-incoming-stock]").forEach(field => { field.hidden = skipped; });
+    $("[data-incoming-product]", row).required = existing;
+    $("[data-incoming-name]", row).required = fresh;
+    $("[data-incoming-price]", row).required = fresh;
+    $("[data-incoming-quantity]", row).required = !skipped;
+  }
+
+  function addLine(item) {
+    const row = $("#incoming-line-template").content.firstElementChild.cloneNode(true);
+    const action = $("[data-incoming-action]", row);
+    $("legend", row).textContent = item ? "Item " + item.line + " · " + item.name : "Produto";
+    if (item) {
+      row.dataset.line = item.line;
+      const info = $("[data-incoming-line-info]", row);
+      info.hidden = false;
+      info.textContent = [item.sku, item.qty + " " + item.unit,
+        item.cost_cents === null ? "Informe o custo unitário" : "Custo no XML " + price(item.cost_cents)].filter(Boolean).join(" · ");
+      $("[data-incoming-name]", row).value = item.name.slice(0, 100);
+      $("[data-incoming-cost]", row).value = item.cost_cents === null ? "" : decimalText(item.cost_cents, 2);
+      if (Number.isInteger(Number(item.qty)) && Number(item.qty) <= 999999) $("[data-incoming-quantity]", row).value = Number(item.qty);
+    } else {
+      $('option[value="skip"]', action).remove();
+      action.value = "existing";
+      $("[data-incoming-quantity]", row).value = 1;
+      const remove = $("[data-incoming-remove]", row);
+      remove.hidden = false;
+      remove.addEventListener("click", () => row.remove());
+    }
+    action.addEventListener("change", () => updateLine(row));
+    updateLine(row);
+    lines.append(row);
+    return row;
+  }
+
+  function dialogView(title, info = "") {
+    $("#incoming-title").textContent = title;
+    $("#incoming-note-info").textContent = info;
+    $("#incoming-note-info").hidden = !info;
+    $("#incoming-note-assets").hidden = true;
+    $("#incoming-receipt-details").hidden = true;
+    receiptForm.hidden = true;
+    if (!dialog.open) dialog.showModal();
+  }
+
+  function fillReceipt(data, products) {
+    note = data;
+    movementKey = requestKey();
+    catalog = new Map(products.map(item => [[item.sku, item.name, "#" + item.id].filter(Boolean).join(" · "), item.id]));
+    $("#incoming-catalog-options").replaceChildren(...Array.from(catalog.keys(), label => new Option(label, label)));
+    receiptForm.reset();
+    notice(receiptForm);
+    receiptForm.elements.received_on.value = receiptForm.elements.received_on.max = today();
+    receiptForm.querySelectorAll("[data-incoming-manual]").forEach(field => { field.hidden = Boolean(data); });
+    receiptForm.elements.supplier.required = !data;
+    $("#incoming-add-line").hidden = Boolean(data);
+    lines.replaceChildren();
+    if (data) data.items.forEach(addLine);
+    else addLine();
+    receiptForm.hidden = false;
+  }
+
+  async function openNote(id = null) {
+    const request = ++opening;
+    const version = routeVersion;
+    try {
+      const data = id === null ? null : await api("/entradas/notas/" + id);
+      const actionable = !data || (data.fiscal_state === "disponivel" && data.verified && !data.receipt_id);
+      const products = actionable ? await api("/products") : [];
+      if (version !== routeVersion || request !== opening) return;
+      dialogView(data ? "Conferir NF-e " + data.number : "Lançar entrada manual",
+        data ? [data.supplier, dateText(data.issued_on), data.access_key].join(" · ") : "");
+      if (data?.has_xml) {
+        const assets = $("#incoming-note-assets");
+        assets.replaceChildren(link("Baixar XML", "/api/entradas/notas/" + id + "/xml"));
+        assets.hidden = false;
+      }
+      if (actionable) fillReceipt(data, products);
+      else if (data?.receipt_id) await openReceipt(data.receipt_id);
+    } catch (error) {
+      if (version === routeVersion && request === opening) notice(notesPanel, error.message, true);
+    }
+  }
+
+  async function openReceipt(id) {
+    const request = ++opening;
+    const version = routeVersion;
+    try {
+      const entry = await api("/entradas/recebimentos/" + id);
+      if (request !== opening || version !== routeVersion) return;
+      dialogView("Entrada " + entry.id, [entry.supplier, dateText(entry.received_on), entry.access_key].filter(Boolean).join(" · "));
+      const details = $("#incoming-receipt-details");
+      details.hidden = false;
+      renderTable(details, ["Produto", "Quantidade", "Custo unitário"], entry.items.map(item => [
+        item.name, item.quantity, item.cost_cents === null ? "—" : price(item.cost_cents),
+      ]));
+    } catch (error) {
+      if (request === opening && version === routeVersion) notice(notesPanel, error.message, true);
+    }
+  }
+
+  function readLines() {
+    return Array.from(lines.children).filter(row => $("[data-incoming-action]", row).value !== "skip").map(row => {
+      const action = $("[data-incoming-action]", row).value;
+      const enteredCost = $("[data-incoming-cost]", row).value.trim();
+      const cost = enteredCost ? decimalUnits(enteredCost, 2, 999999999) : null;
+      if (enteredCost && cost === null) throw new Error("Confira o custo por unidade de cada produto.");
+      const entry = {quantity: Number($("[data-incoming-quantity]", row).value), cost_cents: cost};
+      if (note) entry.line = Number(row.dataset.line);
+      if (action === "existing") {
+        entry.product_id = catalog.get($("[data-incoming-product]", row).value);
+        if (!entry.product_id) throw new Error("Selecione o produto na lista de sugestões do catálogo.");
+        entry.update_cost = $("[data-incoming-update]", row).checked;
+        if (entry.update_cost && cost === null) throw new Error("Informe o custo por unidade para atualizar o catálogo.");
+      } else {
+        entry.name = $("[data-incoming-name]", row).value;
+        entry.sku = $("[data-incoming-sku]", row).value;
+        entry.price_cents = decimalUnits($("[data-incoming-price]", row).value, 2, 999999999);
+        if (!entry.price_cents) throw new Error("Informe o preço de venda de cada novo produto.");
+      }
+      return entry;
+    });
+  }
+
+  async function querySupplier(accessKey = "") {
+    if (syncButton.disabled) return;
+    syncing = true;
+    showSyncState();
+    notice(syncPanel, accessKey ? "Consultando a chave na SEFAZ…" : "Consultando NF-e recebidas…");
+    try {
+      const response = await api("/entradas/consultar", "POST", {access_key: accessKey});
+      notice(syncPanel, response.message, response.failed);
+      if (response.note_id) $("#incoming-search").elements.q.value = accessKey;
+    } catch (error) {
+      notice(syncPanel, error.message, true);
+    } finally {
+      syncing = false;
+      if (!view.hidden) await load(routeVersion, false).catch(error => notice(notesPanel, error.message, true));
+      showSyncState();
+    }
+  }
+
+  function init() {
+    $("#incoming-manual").addEventListener("click", () => openNote());
+    $("#incoming-add-line").addEventListener("click", () => $("[data-incoming-product]", addLine()).focus());
+    $("#incoming-search").addEventListener("submit", (event) => {
+      event.preventDefault();
+      void load().catch(error => notice(notesPanel, error.message, true));
+    });
+    handleSubmit(xmlForm, async ({xml}) => {
+      if (!xml.size || xml.size > 1000000) throw new Error("Selecione o XML completo de até 1 MB.");
+      await api("/entradas/xml", "POST", xml);
+      xmlForm.reset();
+      notice(xmlForm, "XML importado. Use Verificar na SEFAZ para liberar a conferência dos itens.");
+      if (!view.hidden) {
+        await load();
+      }
+    });
+    handleSubmit(receiptForm, async (data) => {
+      const items = readLines();
+      if (!items.length) throw new Error("Selecione pelo menos um item para lançar.");
+      const payload = {...data, request_key: movementKey, note_id: note?.id, lines: items};
+      const result = await api("/entradas/receber", "POST", payload);
+      dialog.close();
+      if (!view.hidden) {
+        try { await load(); }
+        catch (error) { notice(notesPanel, "Entrada " + result.id + " lançada. " + error.message, true); return; }
+        notice(notesPanel, "Entrada " + result.id + " lançada. Estoque atualizado.");
+      }
+    });
+    syncButton.addEventListener("click", () => querySupplier());
+    keyForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const accessKey = keyForm.elements.access_key.value.replace(/\s/g, "").toUpperCase();
+      if (!/^[0-9]{6}[A-Z0-9]{12}[0-9]{26}$/.test(accessKey) || accessKey.slice(20, 22) !== "55") {
+        notice(syncPanel, "Digite ou cole a chave de 44 caracteres de uma NF-e modelo 55.", true);
+        return;
+      }
+      void querySupplier(accessKey);
+    });
+  }
+
+  return {init, load};
+})();
+
 const billing = (() => {
   let billingInitialized = false;
   let billingData;
@@ -1911,7 +2563,7 @@ const billing = (() => {
   }
 
   function renderBillingProducts(products) {
-    renderTable($("#billing-product-table"), ["Produto", "Qtd.", "Venda líquida", "Custo total", "Comissão", "Margem após comissão"],
+    renderTable($("#billing-product-table"), ["Produto", "Qtd.", "Venda líquida", "Comissão", "Valor após comissão", "Custo total", "Margem"],
       products.map((product) => {
         const missing = product.unknown_quantity;
         const coverage = (value, empty) => {
@@ -1920,8 +2572,9 @@ const billing = (() => {
           if (missing) detail.append(node("small", missing + " un. sem custo", "commission-note"));
           return detail;
         };
-        return [product.name, product.quantity, price(product.sales_cents), coverage(product.known_cost_cents, "Sem custo cadastrado"),
-          price(product.commission_cents), coverage(product.known_margin_cents, "Indisponível")];
+        return [product.name, product.quantity, price(product.sales_cents), price(product.commission_cents),
+          price(product.after_commission_cents), coverage(product.known_cost_cents, "Sem custo na venda"),
+          coverage(product.known_margin_cents, "Sem custo para calcular")];
       }), "Nenhum produto vendido nesse mês.");
   }
 

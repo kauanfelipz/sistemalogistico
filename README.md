@@ -170,4 +170,12 @@ Para executar diariamente às 22h, use a linha abaixo no crontab do usuário da 
 
 Para testar a restauração, decifre com `gpg --output backup.tar --decrypt arquivo.tar.gpg` e extraia o arquivo em uma pasta privada vazia. Confira uma venda e sua movimentação no catálogo copiado, além do histórico fiscal. Para recuperação da instalação, feche a loja e o bot e preserve os arquivos atuais antes de colocar as cópias em seus caminhos originais. O vínculo com o catálogo usa o caminho absoluto. Reenvie o certificado pelo painel Fiscal.
 
+Se o caminho do catálogo mudou, use os dois bancos extraídos do mesmo backup. Com a loja e o bot fechados, rode o comando abaixo sobre as cópias restauradas. Ele verifica os bancos, mostra os caminhos anterior e novo e registra a revinculação na auditoria.
+
+```bash
+python3 backup_loja.py --revincular-catalogo --banco /nova/pasta/loja.sqlite3 --catalog-database /nova/pasta/produtos.db
+```
+
+No Windows instalado, use `"%LOCALAPPDATA%\Programs\OverSystemLoja\runtime\python.exe" "%LOCALAPPDATA%\Programs\OverSystemLoja\app\backup_loja.py"` no Prompt de Comando com as mesmas opções e os caminhos locais. Depois inicie a loja apontando `--catalog-database` para o novo caminho.
+
 A tabela local `security_audit` registra operações de usuários, configuração e emissão fiscal e entradas de estoque. A data é UTC. Uma operação com resultado `iniciada` exige conferir o registro correspondente antes de tentar novamente.

@@ -694,6 +694,7 @@
       <div id="incoming-lines"></div>
       <div class="actions">
         <button type="button" class="secondary" id="incoming-add-line">Adicionar item</button>
+        <button type="button" class="secondary" id="incoming-restart" hidden>Reiniciar lançamento manual</button>
         <button type="submit">Confirmar entrada no estoque</button>
       </div>
       <p class="notice" role="status" hidden></p>
@@ -870,6 +871,25 @@
     <dl class="facts network-facts">
       <div><dt>Endereço</dt><dd><a id="network-url"></a></dd></div>
     </dl>
+  </dialog>
+
+  <dialog id="order-draft-review" aria-labelledby="order-draft-review-title">
+    <header class="card-heading">
+      <h2 id="order-draft-review-title">Revisar texto antes de enviar ao Gemini</h2>
+      <form method="dialog"><button class="secondary">Cancelar</button></form>
+    </header>
+    <p>Confira e edite os campos abaixo. Dados detectados aparecem como [***]. Remova qualquer endereço, documento, telefone ou senha que ainda apareça no texto.</p>
+    <form id="order-draft-review-form" method="post">
+      <div class="fields">
+        <label class="wide">Equipamento<input name="equipment" maxlength="150"></label>
+        <label>Marca<input name="brand" maxlength="100"></label>
+        <label>Modelo<input name="model" maxlength="100"></label>
+        <label class="wide">Serviço solicitado<textarea name="brief" rows="4" maxlength="5000" required></textarea></label>
+        <label class="wide">Sintomas ou constatações<textarea name="findings" rows="4" maxlength="5000"></textarea></label>
+      </div>
+      <div class="actions"><button type="submit">Enviar ao Gemini</button></div>
+      <p class="notice" role="status" hidden></p>
+    </form>
   </dialog>
 
   <dialog id="order-draft-dialog" aria-labelledby="order-draft-title">

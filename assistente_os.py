@@ -139,6 +139,29 @@ SCHEMA = {
 }
 RUNNING = BoundedSemaphore(2)
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
+PRIVATE_PATTERNS = (
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)"),
+    re.compile(r"(?i)<(?:\?xml\b|(?:\w+:)?(?:nfeProc|NFe|NFSe|DPS)\b)[\s\S]*"),
+    re.compile(r"(?im)\bendere[çc]o[ \t]*:[^\r\n]+"),
+    re.compile(r"(?i)\b(?:bearer|basic)[ \t]+[A-Z0-9._~+/\-=]+"),
+    re.compile(r"""(?ix)\b(?:senha|password|passwd|secret|chave(?:[ _-]+(?:de[ _-]+)?(?:api|acesso|privada))?|api[_ -]?key|
+                 [a-z_-]*token)\b["']?[ \t]*[:=][ \t]*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)"""),
+    re.compile(r"\b(?:AIza[\w-]{30,}|sk-[\w-]{16,}|(?:gh[pousr]_|github_pat_|xox[baprs]-)[\w-]{12,})\b"),
+    re.compile(r"\beyJ[\w-]+\.[\w-]+\.[\w-]+\b"),
+    re.compile(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b"),
+    re.compile(r"(?i)\b(?:[A-Z0-9]{2}\.[A-Z0-9]{3}\.[A-Z0-9]{3}/[A-Z0-9]{4}-\d{2}|\d{14})\b"),
+    re.compile(r"\b(?:\d{3}\.\d{3}\.\d{3}-\d{2}|\d{11})\b"),
+    re.compile(r"(?<!\w)(?:\+?55[ .-]?)?(?:(?:\(\d{2}\)|\d{2})[ .-]?)?[2-9]\d{3,4}[ .-]?\d{4}(?!\w)"),
+)
+
+
+def sanitize_context(context):
+    sanitized = {}
+    for field, value in context.items():
+        for pattern in PRIVATE_PATTERNS:
+            value = pattern.sub("[***]", value)
+        sanitized[field] = value
+    return sanitized
 
 
 class DraftError(Exception):
@@ -179,7 +202,7 @@ def generate_draft(model, api_key, context):
     try:
         body = {
             "systemInstruction": {"parts": [{"text": SYSTEM}]},
-            "contents": [{"role": "user", "parts": [{"text": json.dumps(context, ensure_ascii=False)}]}],
+            "contents": [{"role": "user", "parts": [{"text": json.dumps(sanitize_context(context), ensure_ascii=False)}]}],
             "generationConfig": {
                 "temperature": 0.2, "maxOutputTokens": 1600,
                 "responseMimeType": "application/json", "responseJsonSchema": SCHEMA,

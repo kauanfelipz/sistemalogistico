@@ -11,6 +11,7 @@ CATALOG_PRODUCTS = """
     FROM catalog.produtos p LEFT JOIN main.products local ON local.bot_product_id = p.id
     WHERE p.ativo = 1
 """
+CATALOG_REQUIRED_FIELDS = {"id", "nome", "descricao", "condicao", "preco", "preco_minimo", "estoque", "ativo"}
 
 
 class CatalogStorageError(ValueError):
@@ -50,8 +51,7 @@ def require_atomic_journals(db):
 
 def initialize_catalog(db):
     fields = {row["name"] for row in db.execute("PRAGMA catalog.table_info(produtos)")}
-    required = {"id", "nome", "descricao", "condicao", "preco", "preco_minimo", "estoque", "ativo"}
-    if not required <= fields:
+    if not CATALOG_REQUIRED_FIELDS <= fields:
         raise ValueError("O arquivo selecionado não tem o catálogo do Messenger Bot inicializado.")
     catalog_file = next(row["file"] for row in db.execute("PRAGMA database_list") if row["name"] == "catalog")
     if db.execute("SELECT 1 FROM main.sqlite_master WHERE name = 'loja_catalogo'").fetchone():
@@ -94,6 +94,34 @@ def verify_catalog_path(db, catalog_file):
     linked = db.execute("SELECT catalog_path FROM loja_catalogo WHERE id = 1").fetchone()
     if linked and linked["catalog_path"] != catalog_file:
         raise ValueError("A loja já está vinculada a outro catálogo. Confira o caminho informado.")
+
+
+def relink_catalog(db, actor):
+    require_atomic_journals(db)
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        for schema in ("main", "catalog"):
+            if (db.execute(f"PRAGMA {schema}.integrity_check").fetchone()[0] != "ok"
+                    or db.execute(f"PRAGMA {schema}.foreign_key_check").fetchone() is not None):
+                label = "loja" if schema == "main" else "catálogo"
+                raise CatalogStorageError(f"Falha na verificação de integridade do banco ({label}).")
+        fields = {row["name"] for row in db.execute("PRAGMA catalog.table_info(produtos)")}
+        if not (CATALOG_REQUIRED_FIELDS | {"loja_sku", "loja_revision"}) <= fields:
+            raise CatalogStorageError("Use o produtos.db já integrado à loja e extraído do mesmo backup.")
+        existing = db.execute("SELECT catalog_path FROM loja_catalogo WHERE id=1").fetchone()
+        if not existing:
+            raise CatalogStorageError("O banco da loja restaurado não tem um vínculo anterior.")
+        if db.execute("""SELECT 1 FROM main.products p LEFT JOIN catalog.produtos c ON c.id=p.bot_product_id
+                         WHERE p.bot_product_id IS NOT NULL AND c.id IS NULL LIMIT 1""").fetchone():
+            raise CatalogStorageError("O catálogo restaurado não contém todos os produtos vinculados à loja.")
+        old_path = existing["catalog_path"]
+        new_path = next(row["file"] for row in db.execute("PRAGMA database_list") if row["name"] == "catalog")
+        print(f"Catálogo anterior: {old_path}\nCatálogo informado: {new_path}", flush=True)
+        if old_path == new_path:
+            return
+        db.execute("UPDATE loja_catalogo SET catalog_path=? WHERE id=1", (new_path,))
+        db.execute("INSERT INTO security_audit(actor,action,target,result) VALUES (?,?,?,?)",
+                   (actor, "Revincular catálogo", f"{old_path}\n{new_path}", "concluída"))
 
 
 def normalized_name(name):

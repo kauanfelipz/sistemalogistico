@@ -25,7 +25,7 @@ import historico_fiscal
 import emissao_fiscal as emissao
 from plataforma_loja import pasta_dados
 from acesso_rede import COOKIE, LanAccess, local_network
-from assistente_os import DraftError, gemini_config, generate_draft
+from assistente_os import DraftError, gemini_config, generate_draft, sanitize_context
 from armazenamento_loja import (
     CATALOG_PRODUCTS, CatalogStorageError, attach_catalog, initialize_catalog, local_product_id, require_atomic_journals,
 )
@@ -1044,6 +1044,11 @@ def dispatch(db, method, path, query, data):
         if path == "/api/entradas":
             search = query.get("q", [""])[0].strip()[:150].casefold()
             return entradas.list_entries(db, supplier_destination(), search)
+        if path == "/api/entradas/recebimentos/pendente":
+            request_key = string({"request_key": query.get("request_key", [""])[0]},
+                                 "request_key", "a chave da entrada", 80, required=True)
+            receipt = db.execute("SELECT id FROM stock_receipts WHERE request_key=?", (request_key,)).fetchone()
+            return {"id": receipt["id"] if receipt else None}
         note = re.fullmatch(r"/api/entradas/notas/([1-9][0-9]{0,14})", path)
         if note:
             result = entradas.note_detail(db, supplier_destination(required=True), int(note[1]))
@@ -1081,7 +1086,7 @@ def dispatch(db, method, path, query, data):
             "/api/commission-settlements": close_commission_period,
             "/api/commission-reimbursements": register_commission_reimbursement,
             "/api/employees": save_employee, "/api/payables": save_payable,
-            "/api/sales-quotes": save_sales_quote, "/api/entradas/receber": register_stock_receipt,
+            "/api/sales-quotes": save_sales_quote,
         }
         if path in actions:
             return actions[path](db, data)
@@ -1383,11 +1388,11 @@ def supplier_query_message(result, access_key, total, unreadable, failed):
     return message
 
 
-def register_stock_receipt(db, data):
+def register_stock_receipt(db, data, username):
     request_key = string(data, "request_key", "a chave da entrada", 80, required=True)
     existing = db.execute("SELECT id FROM stock_receipts WHERE request_key=?", (request_key,)).fetchone()
     if existing:
-        return {"id": existing["id"]}
+        return {"id": existing["id"], "already_received": True}
     note_id = data.get("note_id")
     destination = supplier_destination(required=note_id is not None)
     note = None
@@ -1439,6 +1444,8 @@ def register_stock_receipt(db, data):
                 db.execute("UPDATE products SET cost_cents=? WHERE id=?", (cost, local_product_id(db, item)))
         db.execute("""INSERT INTO stock_receipt_items(receipt_id,line,product_id,name,quantity,cost_cents)
                       VALUES (?,?,?,?,?,?)""", (receipt_id, number, local_product_id(db, item), item["name"], quantity, cost))
+    db.execute("INSERT INTO security_audit(actor,action,target,result) VALUES (?,?,?,?)",
+               (username, "POST /api/entradas/receber", str(receipt_id), "concluída"))
     return {"id": receipt_id}
 
 
@@ -1466,15 +1473,28 @@ def draft_order(database, order_id, data, gemini):
     with connect(database) as db:
         entry = order(db, order_id)
     document = entry["document"]
+    fields = {"equipment": entry["equipment"], "brand": document.get("brand", ""),
+              "model": document.get("model", ""), **data}
+    if data.get("send") is not True:
+        fields["equipment"] = entry["equipment"]
     context = {
-        "equipamento": entry["equipment"],
-        "marca": string(data, "brand", "A marca", 100) if "brand" in data else document.get("brand", ""),
-        "modelo": string(data, "model", "O modelo", 100) if "model" in data else document.get("model", ""),
-        "serviço solicitado": string(data, "brief", "a descrição breve do serviço", 5000, required=True),
-        "sintomas relatados ou constatações fornecidas": string(data, "findings", "O diagnóstico", 5000),
+        "equipment": string(fields, "equipment", "O equipamento", 150),
+        "brand": string(fields, "brand", "A marca", 100),
+        "model": string(fields, "model", "O modelo", 100),
+        "brief": string(fields, "brief", "a descrição breve do serviço", 5000, required=True),
+        "findings": string(fields, "findings", "O diagnóstico", 5000),
     }
+    sanitized = sanitize_context(context)
+    if data.get("send") is not True or context != sanitized:
+        return {"preview": sanitized}
     model, api_key = gemini
-    return generate_draft(model, api_key, context)
+    return generate_draft(model, api_key, {
+        "equipamento": sanitized["equipment"],
+        "marca": sanitized["brand"],
+        "modelo": sanitized["model"],
+        "serviço solicitado": sanitized["brief"],
+        "sintomas relatados ou constatações fornecidas": sanitized["findings"],
+    })
 
 
 class StoreServer(ThreadingHTTPServer):
@@ -1663,7 +1683,7 @@ class Handler(BaseHTTPRequestHandler):
             draft_match = re.fullmatch(r"/api/orders/([1-9][0-9]{0,14})/draft", path.path)
             issue = re.fullmatch(r"/api/(orders|sales)/([1-9][0-9]{0,14})/fiscal/(emitir|consultar)", path.path)
             cancellation = re.fullmatch(r"/api/sales/([1-9][0-9]{0,14})/cancelar", path.path)
-            if write and (issue or certificate_route or setup_route or path.path in ("/api/entradas/receber", "/api/accounts")):
+            if write and (issue or certificate_route or setup_route or path.path == "/api/accounts"):
                 action = self.command + " " + path.path
                 target = ""
                 if path.path == "/api/accounts":
@@ -1726,6 +1746,8 @@ class Handler(BaseHTTPRequestHandler):
                         result = rows(db, "SELECT occurred_at,actor,action,target,result FROM security_audit ORDER BY id DESC LIMIT 100")
                     elif path.path == "/api/accounts":
                         result = manage_accounts(db, self.command, data)
+                    elif self.command == "POST" and path.path == "/api/entradas/receber":
+                        result = register_stock_receipt(db, data, user["username"])
                     else:
                         result = dispatch(db, self.command, path.path, parse_qs(path.query), data)
                 status = 201 if self.command == "POST" and not cancellation else 200

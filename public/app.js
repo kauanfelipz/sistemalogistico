@@ -22,6 +22,8 @@ const commissionSettleDialog = $("#commission-settle-dialog");
 const commissionSettleForm = $("#commission-settle-form");
 const labelForm = $("#label-form");
 const labelDialog = $("#label-dialog");
+const draftReviewDialog = $("#order-draft-review");
+const draftReviewForm = $("#order-draft-review-form");
 const orderDraftDialog = $("#order-draft-dialog");
 const cart = new Map();
 const money = new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL" });
@@ -46,6 +48,7 @@ let activeSeller;
 let activeCommissionEntry;
 let closingCommission;
 let orderDraft;
+let orderDraftReview;
 let salesQuote;
 let salesQuoteKey;
 let salesQuoteDirty = false;
@@ -717,24 +720,57 @@ async function requestOrderDraft() {
     return;
   }
   button.disabled = true;
-  draftFeedback("Gerando rascunho com o Gemini…");
+  draftFeedback("Preparando o texto para revisão…");
   try {
-    const draft = await api("/orders/" + id + "/draft", "POST", inputs);
+    const {preview} = await api("/orders/" + id + "/draft", "POST", inputs);
     if (version !== routeVersion) return;
     if (JSON.stringify(inputs) !== JSON.stringify(draftInputs())) {
-      draftFeedback("Os dados mudaram durante a geração. Gere o rascunho novamente.", true);
+      draftFeedback("Os dados mudaram. Abra a revisão novamente.", true);
       return;
     }
-    orderDraft = { draft, inputs, id };
-    $("#draft-diagnosis").textContent = draft.diagnosis;
-    $("#draft-service").textContent = draft.work_needed;
+    orderDraftReview = {inputs, id, version};
+    fillDraftReview(preview);
+    notice(draftReviewForm);
     draftFeedback();
-    orderDraftDialog.showModal();
+    draftReviewDialog.showModal();
   } catch (error) {
     if (version === routeVersion) draftFeedback(error.message, true);
   } finally {
     button.disabled = false;
   }
+}
+
+function fillDraftReview(preview) {
+  for (const [name, value] of Object.entries(preview)) draftReviewForm.elements[name].value = value;
+}
+
+async function sendOrderDraft(data) {
+  const review = orderDraftReview;
+  const {inputs, id, version} = review;
+  const current = () => review === orderDraftReview && version === routeVersion && activeOrder?.id === id
+    && JSON.stringify(inputs) === JSON.stringify(draftInputs());
+  if (!current()) throw new Error("Os dados da OS mudaram. Abra a revisão novamente.");
+  notice(draftReviewForm, "Gerando rascunho com o Gemini…");
+  const fields = draftReviewForm.querySelectorAll("input, textarea");
+  fields.forEach(field => { field.readOnly = true; });
+  let draft;
+  try {
+    draft = await api("/orders/" + id + "/draft", "POST", {...data, send: true});
+  } finally {
+    fields.forEach(field => { field.readOnly = false; });
+  }
+  if (!draftReviewDialog.open || review !== orderDraftReview) return;
+  if (!current()) throw new Error("Os dados da OS mudaram. Abra a revisão novamente.");
+  if (draft.preview) {
+    fillDraftReview(draft.preview);
+    notice(draftReviewForm, "Mais dados foram mascarados. Confira o texto antes de enviar.");
+    return;
+  }
+  orderDraft = {draft, inputs, id};
+  $("#draft-diagnosis").textContent = draft.diagnosis;
+  $("#draft-service").textContent = draft.work_needed;
+  draftReviewDialog.close();
+  orderDraftDialog.showModal();
 }
 
 function applyOrderDraft() {
@@ -1885,6 +1921,7 @@ function init() {
   $("#new-label").addEventListener("click", () => openLabel(newOrder));
   $("#order-label").addEventListener("click", () => openLabel(activeOrder));
   $("#generate-order-draft").addEventListener("click", requestOrderDraft);
+  handleSubmit(draftReviewForm, sendOrderDraft);
   $("#apply-order-draft").addEventListener("click", applyOrderDraft);
   for (const id of ["#order-document", "#order-whatsapp"]) {
     $(id).addEventListener("click", (event) => {
@@ -2216,6 +2253,7 @@ const incoming = (() => {
   const view = $("#entradas");
   const dialog = $("#incoming-dialog");
   const receiptForm = $("#incoming-receive-form");
+  const restartReceipt = $("#incoming-restart");
   const lines = $("#incoming-lines");
   const notesPanel = $("#incoming-notes-title").closest("section");
   const syncButton = $("#incoming-sync");
@@ -2231,6 +2269,10 @@ const incoming = (() => {
   let issuer;
   let retryAt = 0;
   let syncing = false;
+
+  function manualReceiptStorage() {
+    return "loja:entrada-manual:" + config.user.username;
+  }
 
   function showSyncState() {
     clearTimeout(syncTimer);
@@ -2341,9 +2383,9 @@ const incoming = (() => {
     if (!dialog.open) dialog.showModal();
   }
 
-  function fillReceipt(data, products) {
+  function fillReceipt(data, products, pendingKey) {
     note = data;
-    movementKey = requestKey();
+    movementKey = pendingKey || requestKey();
     catalog = new Map(products.map(item => [[item.sku, item.name, "#" + item.id].filter(Boolean).join(" · "), item.id]));
     $("#incoming-catalog-options").replaceChildren(...Array.from(catalog.keys(), label => new Option(label, label)));
     receiptForm.reset();
@@ -2352,16 +2394,29 @@ const incoming = (() => {
     receiptForm.querySelectorAll("[data-incoming-manual]").forEach(field => { field.hidden = Boolean(data); });
     receiptForm.elements.supplier.required = !data;
     $("#incoming-add-line").hidden = Boolean(data);
+    restartReceipt.hidden = !pendingKey;
     lines.replaceChildren();
     if (data) data.items.forEach(addLine);
     else addLine();
     receiptForm.hidden = false;
+    if (pendingKey) notice(receiptForm, "Há uma tentativa sem confirmação. Confira os lançamentos e preencha a mesma entrada para tentar novamente.");
   }
 
   async function openNote(id = null) {
     const request = ++opening;
     const version = routeVersion;
     try {
+      const pendingKey = id === null ? localStorage.getItem(manualReceiptStorage()) : null;
+      if (pendingKey) {
+        const receipt = await api("/entradas/recebimentos/pendente?request_key=" + encodeURIComponent(pendingKey));
+        if (version !== routeVersion || request !== opening) return;
+        if (receipt.id !== null) {
+          if (localStorage.getItem(manualReceiptStorage()) === pendingKey) localStorage.removeItem(manualReceiptStorage());
+          await openReceipt(receipt.id);
+          if (!view.hidden) await load();
+          return;
+        }
+      }
       const data = id === null ? null : await api("/entradas/notas/" + id);
       const actionable = !data || (data.fiscal_state === "disponivel" && data.verified && !data.receipt_id);
       const products = actionable ? await api("/products") : [];
@@ -2373,7 +2428,7 @@ const incoming = (() => {
         assets.replaceChildren(link("Baixar XML", "/api/entradas/notas/" + id + "/xml"));
         assets.hidden = false;
       }
-      if (actionable) fillReceipt(data, products);
+      if (actionable) fillReceipt(data, products, pendingKey);
       else if (data?.receipt_id) await openReceipt(data.receipt_id);
     } catch (error) {
       if (version === routeVersion && request === opening) notice(notesPanel, error.message, true);
@@ -2440,6 +2495,12 @@ const incoming = (() => {
 
   function init() {
     $("#incoming-manual").addEventListener("click", () => openNote());
+    restartReceipt.addEventListener("click", () => {
+      if ($("button[type=submit]", receiptForm).disabled) return;
+      if (!confirm("Confira as entradas lançadas antes de descartar esta tentativa. Reiniciar libera uma nova entrada de estoque. Continuar?")) return;
+      if (localStorage.getItem(manualReceiptStorage()) === movementKey) localStorage.removeItem(manualReceiptStorage());
+      void openNote();
+    });
     $("#incoming-add-line").addEventListener("click", () => $("[data-incoming-product]", addLine()).focus());
     $("#incoming-search").addEventListener("submit", (event) => {
       event.preventDefault();
@@ -2458,12 +2519,25 @@ const incoming = (() => {
       const items = readLines();
       if (!items.length) throw new Error("Selecione pelo menos um item para lançar.");
       const payload = {...data, request_key: movementKey, note_id: note?.id, lines: items};
+      const storage = note ? null : manualReceiptStorage();
+      if (storage) {
+        const pendingKey = localStorage.getItem(storage);
+        if (pendingKey && pendingKey !== payload.request_key) {
+          throw new Error("Há uma tentativa manual anterior. Feche e reabra o lançamento manual para conferi-la.");
+        }
+        localStorage.setItem(storage, payload.request_key);
+        restartReceipt.hidden = false;
+      }
       const result = await api("/entradas/receber", "POST", payload);
-      dialog.close();
+      if (storage && localStorage.getItem(storage) === payload.request_key) localStorage.removeItem(storage);
+      if (movementKey === payload.request_key) {
+        if (result.already_received) await openReceipt(result.id);
+        else dialog.close();
+      }
       if (!view.hidden) {
         try { await load(); }
         catch (error) { notice(notesPanel, "Entrada " + result.id + " lançada. " + error.message, true); return; }
-        notice(notesPanel, "Entrada " + result.id + " lançada. Estoque atualizado.");
+        notice(notesPanel, "Entrada " + result.id + (result.already_received ? " já estava lançada." : " lançada. Estoque atualizado."));
       }
     });
     syncButton.addEventListener("click", () => querySupplier());

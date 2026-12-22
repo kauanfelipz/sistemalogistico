@@ -54,7 +54,7 @@ def editor(path):
         raise FiscalError("Instale as dependências fiscais de requirements.txt no servidor.", 503) from None
 
     config = emissao.read_settings(path, allow_missing=True)
-    nfce, nfse = (mapping(config.get(key)) for key in ("nfce", "nfse"))
+    nfce, nfse, nfe = (mapping(config.get(key)) for key in ("nfce", "nfse", "nfe"))
     taxes = mapping(nfse.get("tributos"))
     return {
         "revision": revision(config), "layouts": LEIAUTES,
@@ -62,6 +62,7 @@ def editor(path):
             "ambiente": config.get("ambiente") or "homologacao",
             emissao.HOMOLOGATION_START: config.get(emissao.HOMOLOGATION_START, ""),
             "emitente": select(mapping(config.get("emitente")), ISSUER_FIELDS),
+            "nfe": select(nfe, (*NUMBER_FIELDS, "crt", "pis_cst", "cofins_cst")),
             "nfce": {
                 **select(nfce, (*NUMBER_FIELDS, "regime_ibs_cbs", "incluir_ibs_cbs")),
                 "produtos": [{"sku": key, **select(mapping(value), PRODUCT_FIELDS)}
@@ -224,9 +225,19 @@ def save(path, submitted):
     cnpj = emissao.issuer_cnpj({"emitente": issuer})
     from pynfsenacional.config import LEIAUTES
 
+    nfe = current.get("nfe")
+    if "nfe" in data:
+        section55 = section(data, "nfe")
+        nfe = merge(mapping(nfe), {
+            **numbering(section55, "55", "NF-e 55"),
+            "crt": value(section55, "crt", "regime da NF-e 55", 1, pattern="1"),
+            "pis_cst": value(section55, "pis_cst", "CST de PIS da NF-e 55", 2, pattern=r"0[4-9]|49|99", required=True),
+            "cofins_cst": value(section55, "cofins_cst", "CST de COFINS da NF-e 55", 2, pattern=r"0[4-9]|49|99", required=True),
+        })
     cfg = merge(current, {
         "ambiente": environment, emissao.HOMOLOGATION_START: test_start, "emitente": merge(current.get("emitente"), issuer),
         "nfce": nfce_settings(mapping(current.get("nfce")), section(data, "nfce"), issuer),
+        "nfe": nfe,
         "nfse": nfse_settings(mapping(current.get("nfse")), section(data, "nfse"), LEIAUTES),
     })
     old_cnpj = mapping(current.get("emitente")).get("cnpj")

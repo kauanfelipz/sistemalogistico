@@ -1,8 +1,9 @@
 {
   "ambiente": "homologacao",
+  "dfe": {"ambiente": "producao"},
   "certificado": "/caminho/para/certificado-da-loja.pfx",
   "emitente": {
-    "cnpj": "", "razao_social": "", "ie": "",
+    "cnpj": "", "razao_social": "", "ie": "", "uf": "MG",
     "logradouro": "", "numero": "", "bairro": "", "cep": ""
   },
   "nfce": {
@@ -12,6 +13,10 @@
       "CODIGO-DO-PRODUTO": {"origem": "", "gtin": "", "unidade": ""}
     },
     "aliquotas_por_mes": {"2027-03": {"IBS": "", "CBS": ""}}
+  },
+  "nfe": {
+    "serie": null, "primeiro_numero": null,
+    "crt": "", "pis_cst": "", "cofins_cst": ""
   },
   "nfse": {
     "serie": null, "primeiro_numero": null, "inscricao_municipal": "",

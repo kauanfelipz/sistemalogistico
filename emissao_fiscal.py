@@ -10,13 +10,14 @@ from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 
 from plataforma_loja import pasta_dados
-from fiscal import FiscalError, NFE, NFSE, NFSE_KEY
+from fiscal import FiscalError, MAX_XML_BYTES, NFE, NFE_KEY, NFSE, NFSE_KEY
 
 MUNICIPIO = "3143302"
 SOAP = "http://www.w3.org/2003/05/soap-envelope"
+DS = "{http://www.w3.org/2000/09/xmldsig#}"
 WSDL = "http://www.portalfiscal.inf.br/nfe/wsdl/"
 ENV = {"homologacao": "2", "producao": "1"}
-NUMBER_LIMITS = {"65": (999, 999999999), "NFSe": (49999, 999999999999999)}
+NUMBER_LIMITS = {"55": (999, 999999999), "65": (999, 999999999), "NFSe": (49999, 999999999999999)}
 HOMOLOGATION_START = "ibs_cbs_homologacao_desde"
 FORMAS = {"Dinheiro": "01", "Cartão de crédito": "03", "Cartão de débito": "04", "Outro": "99"}
 
@@ -164,8 +165,8 @@ def service_xml(cfg, credential, order, form, series, number, timestamp):
     return assinar_dps(unsigned, pkcs12_data=credential.pfx, senha=credential.password).encode()
 
 
-def access_key(cnpj, series, number, timestamp, code):
-    base = f"31{timestamp:%y%m}{cnpj}65{series:03}{number:09}1{code}"
+def access_key(cnpj, series, number, timestamp, code, model="65"):
+    base = f"31{timestamp:%y%m}{cnpj}{model}{series:03}{number:09}1{code}"
     total = sum((ord(char) - 48) * (2 + i % 8) for i, char in enumerate(reversed(base)))
     digit = 11 - total % 11
     return base + str(digit if digit < 10 else 0)
@@ -223,34 +224,113 @@ def goods_payment(info, sale, form):
            tBand=brand or None, cAut=authorization or None)
 
 
-def goods_xml(cfg, credential, sale, form, series, number, timestamp):
+def nfe55_destination(form):
+    from entradas_fiscais import UF_CODES
+    from pynfsenacional.documentos import cnpj_valido, cpf_valido
+
+    def read(key, label, minimum, maximum):
+        value = form.get(key, "")
+        if not isinstance(value, str) or not minimum <= len(value.strip()) <= maximum:
+            raise FiscalError(f"Preencha {label}.")
+        return value.strip()
+
+    document = re.sub(r"[./\s-]", "", read("dest_doc", "o CPF/CNPJ do destinatário", 11, 20)).upper()
+    cpf = bool(re.fullmatch(r"[0-9]{11}", document) and cpf_valido(document))
+    if not cpf and not (re.fullmatch(r"[A-Z0-9]{12}[0-9]{2}", document) and cnpj_valido(document)):
+        raise FiscalError("O CPF/CNPJ do destinatário é inválido.")
+    uf = read("dest_uf", "a UF do destinatário", 2, 2).upper()
+    city_code = read("dest_ibge", "o código IBGE de sete dígitos do município", 7, 7)
+    if not re.fullmatch(r"[0-9]{7}", city_code) or city_code[:2] != UF_CODES.get(uf):
+        raise FiscalError("O código IBGE do município deve corresponder à UF do destinatário.")
+    cep = re.sub(r"[-\s]", "", read("dest_cep", "o CEP do destinatário", 8, 9))
+    if not re.fullmatch(r"[0-9]{8}", cep):
+        raise FiscalError("Informe um CEP de oito dígitos.")
+    indicator = read("dest_ind_ie", "o indicador de inscrição estadual", 1, 1)
+    ie = re.sub(r"[.\s-]", "", read("dest_ie", "a inscrição estadual", 0, 20))
+    if indicator not in ("1", "2", "9") or (indicator == "1" and not re.fullmatch(r"[0-9]{2,14}", ie)):
+        raise FiscalError("Informe uma inscrição estadual válida para destinatário contribuinte.")
+    if indicator == "2" and ie:
+        raise FiscalError("Deixe a inscrição estadual em branco quando o destinatário for isento.")
+    if ie and not re.fullmatch(r"[0-9]{2,14}", ie):
+        raise FiscalError("Confira a inscrição estadual do destinatário.")
+    operation = "1" if uf == "MG" else "2"
+    if form.get("operation") != operation:
+        raise FiscalError("O tipo de operação deve corresponder à UF do destinatário.")
+    if form.get("freight") not in ("0", "1", "2", "3", "4", "9"):
+        raise FiscalError("Selecione a modalidade de frete.")
+    if form.get("final_consumer") not in ("0", "1") or form.get("presence") not in ("0", "1", "2", "3", "5", "9"):
+        raise FiscalError("Informe consumidor final e indicador de presença.")
+    if indicator == "9" and form["final_consumer"] != "1":
+        raise FiscalError("Informe consumidor final para o destinatário não contribuinte.")
+    identity = {"CPF" if cpf else "CNPJ": document, "xNome": read("dest_name", "o nome do destinatário", 2, 60)}
+    address = {"xLgr": read("dest_street", "o logradouro do destinatário", 2, 60),
+               "nro": read("dest_number", "o número do endereço", 1, 60),
+               "xCpl": read("dest_extra", "o complemento com até 60 caracteres", 0, 60) or None,
+               "xBairro": read("dest_district", "o bairro do destinatário", 2, 60),
+               "cMun": city_code, "xMun": read("dest_city", "o município do destinatário", 2, 60),
+               "UF": uf, "CEP": cep}
+    return identity, address, {"indIEDest": indicator, "IE": ie or None}, read("nature", "a natureza da operação", 2, 60)
+
+
+def goods_xml(cfg, credential, sale, form, series, number, timestamp, *, model="65"):
     from erpbrasil.assinatura.assinatura import Assinatura
     from erpbrasil.assinatura.certificado import Certificado
     from lxml import etree
     from pynfsenacional.documentos import cpf_valido
 
     env = ENV[cfg["ambiente"]]
-    issuer, conf = cfg["emitente"], cfg["nfce"]
+    is_nfe = model == "55"
+    issuer, conf = cfg["emitente"], cfg.get("nfce", {}) if is_nfe else cfg["nfce"]
+    if is_nfe:
+        dest, address, ie, nature = nfe55_destination(form)
+        nfe = cfg.get("nfe", {})
+        if issuer.get("uf", "MG") != "MG":
+            raise FiscalError("Confira a UF do emitente. A transmissão deste sistema utiliza a SEFAZ-MG.")
+        if nfe.get("crt") != "1":
+            raise FiscalError("Confirme o CRT 1 (Simples Nacional) na configuração da NF-e 55.")
+        configured_cst = {
+            "pis_cst": str(nfe.get("pis_cst", "")).strip(),
+            "cofins_cst": str(nfe.get("cofins_cst", "")).strip(),
+        }
+        valid_cst = ("04", "05", "06", "07", "08", "09", "49", "99")
+        missing = [label for field, label in (("pis_cst", "PIS"), ("cofins_cst", "COFINS"))
+                   if configured_cst[field] not in valid_cst]
+        if missing:
+            raise FiscalError(f"Em Fiscal → Configurar emissão → NF-e 55, informe o CST de {' e '.join(missing)} com dois dígitos. Para o Simples Nacional, esta tela aceita 49 ou 99.")
+        nfe = {**nfe, **configured_cst}
     code = f"{secrets.randbelow(100000000):08}"
     cnpj = issuer["cnpj"]
-    key = access_key(cnpj, series, number, timestamp, code)
+    if is_nfe and not re.fullmatch(r"[0-9]{14}", cnpj):
+        raise FiscalError("A emissão com DANFE Code 128C exige CNPJ numérico do emitente.")
+    key = access_key(cnpj, series, number, timestamp, code, model)
     root = etree.Element(NFE + "NFe", nsmap={None: NFE[1:-1]})
     info = add(root, "infNFe")
     info.set("versao", "4.00")
     info.set("Id", "NFe" + key)
-    fields(add(info, "ide"), cUF=31, cNF=code, natOp="Venda de mercadoria", mod=65, serie=series,
-           nNF=number, dhEmi=timestamp.isoformat(timespec="seconds"), tpNF=1, idDest=1, cMunFG=MUNICIPIO,
-           tpImp=4, tpEmis=1, cDV=key[-1], tpAmb=env, finNFe=1, indFinal=1, indPres=1, procEmi=0, verProc="Loja-1")
+    fields(add(info, "ide"), cUF=31, cNF=code, natOp=nature if is_nfe else "Venda de mercadoria", mod=model, serie=series,
+           nNF=number, dhEmi=timestamp.isoformat(timespec="seconds"), tpNF=1, idDest=form["operation"] if is_nfe else 1,
+           cMunFG=MUNICIPIO, tpImp=1 if is_nfe else 4, tpEmis=1, cDV=key[-1], tpAmb=env, finNFe=1,
+           indFinal=form["final_consumer"] if is_nfe else 1, indPres=form["presence"] if is_nfe else 1,
+           indIntermed=0 if is_nfe and form["presence"] in ("2", "3", "9") else None, procEmi=0, verProc="Loja-1")
     emit = add(info, "emit")
     fields(emit, CNPJ=cnpj, xNome=required(issuer, "razao_social"))
     fields(add(emit, "enderEmit"), xLgr=required(issuer, "logradouro"), nro=required(issuer, "numero"),
            xBairro=required(issuer, "bairro"), cMun=MUNICIPIO, xMun="Montes Claros", UF="MG", CEP=required(issuer, "cep"))
     fields(emit, IE=required(issuer, "ie"), CRT=1)
     cpf = re.sub(r"[.\s-]", "", str(form.get("cpf", "")))
-    if cpf:
+    if is_nfe:
+        if env == "2":
+            dest["xNome"] = "NF-E EMITIDA EM AMBIENTE DE HOMOLOGACAO - SEM VALOR FISCAL"
+        node = add(info, "dest")
+        fields(node, **dest)
+        fields(add(node, "enderDest"), **address)
+        fields(node, **ie)
+    elif cpf:
         if not cpf_valido(cpf):
             raise FiscalError("O CPF do consumidor é inválido.")
         fields(add(info, "dest"), CPF=cpf, indIEDest=9)
+    if is_nfe and not 1 <= len(sale["lines"]) <= 990:
+        raise FiscalError("A NF-e precisa conter de 1 a 990 itens de venda.")
     gross = discounts = total_ibs = total_cbs = 0
     issued_on = timestamp.date()
     rtc = homologation_ibs_cbs(cfg, issued_on)
@@ -262,9 +342,15 @@ def goods_xml(cfg, credential, sale, form, series, number, timestamp):
         profile_sku = line.get("fiscal_profile_sku", sku)
         profile = conf.get("produtos", {}).get(profile_sku, {})
         ncm, cfop, csosn = (required(codes, field) for field in ("ncm", "cfop", "icms_code"))
-        if not cfop.startswith("5") or csosn not in ("102", "103", "300", "400", "500"):
+        if is_nfe:
+            prefix = "5" if form["operation"] == "1" else "6"
+            if not re.fullmatch(r"[0-9]{8}", ncm) or not re.fullmatch(prefix + r"[0-9]{3}", cfop):
+                raise FiscalError(f"{sku}: confira o NCM de oito dígitos e o CFOP da operação selecionada.")
+            if csosn not in ("102", "103", "300", "400", "500"):
+                raise FiscalError(f"{sku}: confira o CSOSN. O fluxo cobre 102, 103, 300, 400 e 500 do Simples Nacional.")
+        elif not cfop.startswith("5") or csosn not in ("102", "103", "300", "400", "500"):
             raise FiscalError(f"{sku}: a NFC-e de balcão exige CFOP interno e CSOSN 102, 103, 300, 400 ou 500.")
-        if (cfop == "5405") != (csosn == "500"):
+        if not is_nfe and (cfop == "5405") != (csosn == "500"):
             raise FiscalError(f"{sku}: para revenda de balcão com ICMS-ST já recolhido, informe CFOP 5.405 e CSOSN 500 juntos.")
         profile_fields = {"origem": "Origem", "gtin": "GTIN", "unidade": "Unidade"}
         if csosn == "500":
@@ -272,14 +358,23 @@ def goods_xml(cfg, credential, sale, form, series, number, timestamp):
         missing = [label for key, label in profile_fields.items() if profile.get(key) in (None, "")]
         if missing:
             raise FiscalError(f"{profile_sku}: preencha {', '.join(missing)} em Fiscal → Configurar emissão → NFC-e de vendas.")
-        if not codes.get("sn_activity"):
+        if is_nfe and (
+            not re.fullmatch(r"[0-8]", str(profile["origem"]))
+            or not re.fullmatch(r"SEM GTIN|[0-9]{8}|[0-9]{12,14}", str(profile["gtin"]))
+            or not 1 <= len(str(profile["unidade"]).strip()) <= 6
+            or (profile.get("cest") and not re.fullmatch(r"[0-9]{7}", str(profile["cest"])))
+        ):
+            raise FiscalError(f"{sku}: confira a origem, o GTIN, a unidade comercial e o CEST.")
+        if not codes.get("sn_activity") or (is_nfe and not re.fullmatch(r"[0-9]{1,3}", codes["sn_activity"])):
             raise FiscalError(f"{sku}: preencha a atividade do Simples Nacional (cAtivSN) em Produtos → Dados fiscais.")
         det = add(info, "det")
         det.set("nItem", str(i))
         line_gross = line["quantity"] * line["price_cents"]
         discount = line["discount_cents"]
         net = line_gross - discount
-        name = "NOTA FISCAL EMITIDA EM AMBIENTE DE HOMOLOGACAO - SEM VALOR FISCAL" if env == "2" and i == 1 else line["name"]
+        if is_nfe and (len(sku) > 60 or not 2 <= len(line["name"]) <= 120 or line_gross > 999999999999999):
+            raise FiscalError(f"{sku}: confira o código, a descrição e o valor total do item para a NF-e.")
+        name = "NOTA FISCAL EMITIDA EM AMBIENTE DE HOMOLOGACAO - SEM VALOR FISCAL" if not is_nfe and env == "2" and i == 1 else line["name"]
         fields(add(det, "prod"), cProd=sku, cEAN=profile["gtin"], xProd=name, NCM=ncm, CEST=profile.get("cest"),
                CFOP=cfop, uCom=profile["unidade"], qCom=line["quantity"], vUnCom=money(line["price_cents"]), vProd=money(line_gross),
                cEANTrib=profile["gtin"], uTrib=profile["unidade"], qTrib=line["quantity"], vUnTrib=money(line["price_cents"]),
@@ -287,6 +382,15 @@ def goods_xml(cfg, credential, sale, form, series, number, timestamp):
         tax = add(det, "imposto")
         icms_group = "ICMSSN500" if csosn == "500" else "ICMSSN102"
         fields(add(add(tax, "ICMS"), icms_group), orig=profile["origem"], CSOSN=csosn)
+        if is_nfe:
+            for name, setting in (("PIS", "pis_cst"), ("COFINS", "cofins_cst")):
+                cst = nfe[setting]
+                group = add(add(tax, name), name + ("NT" if cst in ("04", "05", "06", "07", "08", "09") else "Outr"))
+                fields(group, CST=cst)
+                if cst in ("49", "99"):
+                    fields(group, vBC="0.00", pPIS="0.00" if name == "PIS" else None,
+                           pCOFINS="0.00" if name == "COFINS" else None, vPIS="0.00" if name == "PIS" else None,
+                           vCOFINS="0.00" if name == "COFINS" else None)
         if rtc:
             if conf.get("regime_ibs_cbs") != "DAS":
                 raise FiscalError("A NFC-e desta versão cobre o IBS/CBS recolhido no DAS (CRT 1).")
@@ -308,6 +412,8 @@ def goods_xml(cfg, credential, sale, form, series, number, timestamp):
         gross += line_gross
         discounts += discount
     total = add(info, "total")
+    if is_nfe and gross - discounts != sale["total_cents"]:
+        raise FiscalError("A soma dos itens e descontos não corresponde ao total registrado na venda.")
     totals = dict.fromkeys("vBC vICMS vICMSDeson vFCP vBCST vST vFCPST vFCPSTRet vProd vFrete vSeg vDesc vII vIPI vIPIDevol vPIS vCOFINS vOutro vNF".split(), "0.00")
     totals.update(vProd=money(gross), vDesc=money(discounts), vNF=money(gross-discounts))
     fields(add(total, "ICMSTot"), **totals)
@@ -316,19 +422,66 @@ def goods_xml(cfg, credential, sale, form, series, number, timestamp):
         add(t, "vBCIBSCBS", "0.00")
         fields(add(t, "gTribSN"), vIBSSN=money(total_ibs), vCBSSN=money(total_cbs))
         add(total, "vNFTot", money(gross-discounts))
-    fields(add(info, "transp"), modFrete=9)
+    fields(add(info, "transp"), modFrete=form["freight"] if is_nfe else 9)
     goods_payment(info, sale, form)
-    qr = add(root, "infNFeSupl")
-    portal = "https://portalsped.fazenda.mg.gov.br/portalnfce"
-    fields(qr, qrCode=f"{portal}/sistema/qrcode.xhtml?p={key}|3|{env}",
-           urlChave=portal if env == "1" else "https://hportalsped.fazenda.mg.gov.br/portalnfce")
+    if not is_nfe:
+        qr = add(root, "infNFeSupl")
+        portal = "https://portalsped.fazenda.mg.gov.br/portalnfce"
+        fields(qr, qrCode=f"{portal}/sistema/qrcode.xhtml?p={key}|3|{env}",
+               urlChave=portal if env == "1" else "https://hportalsped.fazenda.mg.gov.br/portalnfce")
     cert = Certificado(base64.b64encode(credential.pfx), credential.password)
     return Assinatura(cert).assina_xml2(root, "NFe" + key).encode()
 
 
 def xml_root(data):
     from lxml import etree
-    return etree.fromstring(data, parser=etree.XMLParser(resolve_entities=False, load_dtd=False, no_network=True))
+    try:
+        root = etree.fromstring(data, parser=etree.XMLParser(resolve_entities=False, load_dtd=False, no_network=True))
+    except etree.XMLSyntaxError:
+        raise FiscalError("O arquivo não contém um XML fiscal válido.") from None
+    if root.getroottree().docinfo.doctype:
+        raise FiscalError("O XML fiscal não pode conter declaração DOCTYPE.")
+    return root
+
+
+def signed_nfe55(signed, issuer, environment, *, sale_total=None):
+    if not 0 < len(signed) <= MAX_XML_BYTES:
+        raise FiscalError("Envie o XML assinado da NF-e de até 1 MB.")
+    root = xml_root(signed)
+    info = root.find(NFE + "infNFe")
+    if root.tag != NFE + "NFe" or info is None or info.get("versao") != "4.00":
+        raise FiscalError("Forneça o XML NFe 4.00 assinado, antes da autorização.")
+    if root.prefix or root.nsmap.get(None) != NFE[1:-1]:
+        raise FiscalError("Exporte e assine a NF-e com o namespace fiscal padrão, sem prefixo no elemento NFe.")
+    key = info.get("Id", "").removeprefix("NFe")
+    ide = info.find(NFE + "ide")
+    if (not re.fullmatch(NFE_KEY, key) or info.get("Id") != "NFe" + key
+            or key[20:22] != "55" or ide is None or ide.findtext(NFE + "mod") != "55"):
+        raise FiscalError("O XML assinado precisa ser uma NF-e modelo 55 com chave válida.")
+    if (key[:2] != "31" or ide.findtext(NFE + "cUF") != "31"
+            or ide.findtext(NFE + "tpEmis") != "1"
+            or info.findtext(f"{NFE}emit/{NFE}CNPJ") != issuer or key[6:20] != issuer):
+        raise FiscalError("Use uma NF-e de emissão normal do CNPJ configurado em Minas Gerais.")
+    if ide.findtext(NFE + "tpAmb") != environment or ide.findtext(NFE + "tpImp") != "1":
+        raise FiscalError("Confira o ambiente escolhido e o leiaute DANFE A4 retrato (tpImp=1) no XML assinado.")
+    series, number = (ide.findtext(NFE + field, "") for field in ("serie", "nNF"))
+    if (not re.fullmatch(r"[0-9]{1,3}", series) or not re.fullmatch(r"[0-9]{1,9}", number)
+            or not int(number) or key[22:34] != series.zfill(3) + number.zfill(9)):
+        raise FiscalError("A série ou o número da NF-e diverge da chave.")
+    reference = root.find(f"{DS}Signature/{DS}SignedInfo/{DS}Reference")
+    if (reference is None or reference.get("URI") != "#NFe" + key
+            or not reference.findtext(DS + "DigestValue")
+            or not root.findtext(f"{DS}Signature/{DS}SignatureValue")):
+        raise FiscalError("O XML precisa conter a assinatura da NF-e referenciada pela chave.")
+    if sale_total is not None:
+        if ide.findtext(NFE + "tpNF") != "1" or ide.findtext(NFE + "finNFe") != "1":
+            raise FiscalError("Para esta venda, informe uma NF-e de saída com finalidade normal.")
+        total = info.findtext(f"{NFE}total/{NFE}vNFTot") or info.findtext(f"{NFE}total/{NFE}ICMSTot/{NFE}vNF")
+        if not re.fullmatch(r"[0-9]{1,13}\.[0-9]{2}", total or ""):
+            raise FiscalError("O valor total da NF-e assinada é inválido.")
+        if int(Decimal(total) * 100) != sale_total:
+            raise FiscalError("O total do XML da NF-e diverge do total desta venda. Confira o arquivo selecionado.", 409)
+    return key, int(series), int(number)
 
 
 def send(cfg, credential, model, signed, consult):
@@ -339,8 +492,10 @@ def send(cfg, credential, model, signed, consult):
     import requests
 
     env = ENV[cfg["ambiente"]]
+    if model == "55":
+        signed_nfe55(signed, issuer_cnpj(cfg), env)
     root = xml_root(signed)
-    identity = root[0].get("Id")
+    identity = (root.find(NFE + "infNFe") if model == "55" else root[0]).get("Id")
     with requests.Session() as session:
         session.mount("https://", Pkcs12Adapter(pkcs12_data=credential.pfx, pkcs12_password=credential.password))
         session.verify = cfg.get("ca_bundle") or True
@@ -384,7 +539,9 @@ def send(cfg, credential, model, signed, consult):
                 return "rejeitada", message or "DPS rejeitada pela SEFIN Nacional.", None
             return "pendente", message or f"SEFIN HTTP {response.status_code}. Consulte a DPS.", None
 
-        host = "nfce" if env == "1" else "hnfce"
+        host = ("nfe" if model == "55" else "nfce") if env == "1" else ("hnfe" if model == "55" else "hnfce")
+        base_path = "nfe2" if model == "55" else "nfce"
+        label = "NF-e" if model == "55" else "NFC-e"
         operation = "NFeConsultaProtocolo4" if consult else "NFeAutorizacao4"
         method = "nfeConsultaNF" if consult else "nfeAutorizacaoLote"
         ns = WSDL + operation
@@ -396,9 +553,10 @@ def send(cfg, credential, model, signed, consult):
         if consult:
             fields(payload, tpAmb=env, xServ="CONSULTAR", chNFe=identity[3:])
         else:
-            fields(payload, idLote=root[0].findtext(f"{NFE}ide/{NFE}nNF"), indSinc=1)
+            info = root.find(NFE + "infNFe") if model == "55" else root[0]
+            fields(payload, idLote=info.findtext(f"{NFE}ide/{NFE}nNF"), indSinc=1)
             payload.append(root)
-        response = request("POST", f"https://{host}.fazenda.mg.gov.br/nfce/services/{operation}",
+        response = request("POST", f"https://{host}.fazenda.mg.gov.br/{base_path}/services/{operation}",
                            data=etree.tostring(envelope, encoding="UTF-8", xml_declaration=True),
                            headers={"Content-Type": f'application/soap+xml; charset=utf-8; action="{ns}/{method}"'})
         response.raise_for_status()
@@ -414,14 +572,34 @@ def send(cfg, credential, model, signed, consult):
                 raise FiscalError("O protocolo retornado é de outra chave de acesso.")
             if not consult or status in ("100", "150"):
                 status = detail.findtext(NFE + "cStat")
-        if status in ("100", "150") and detail is not None:
-            if root.findtext(".//{http://www.w3.org/2000/09/xmldsig#}DigestValue") != detail.findtext(NFE+"digVal"):
+        if (status in ("100", "150") and detail is not None
+                and (model != "55" or consult or ret.findtext(NFE + "cStat") == "104")):
+            digest = (root.findtext(f"{DS}Signature/{DS}SignedInfo/{DS}Reference/{DS}DigestValue")
+                      if model == "55" else root.findtext(".//" + DS + "DigestValue"))
+            if digest != detail.findtext(NFE + "digVal"):
                 raise FiscalError("O protocolo recebido não corresponde ao XML assinado.")
+            if model == "55" and (protocol.get("versao") != "4.00"
+                    or detail.findtext(NFE + "tpAmb") != env or not detail.findtext(NFE + "nProt")
+                    or not detail.findtext(NFE + "dhRecbto")
+                    or detail.findtext(NFE + "cStat") not in ("100", "150")):
+                raise FiscalError("A SEFAZ retornou um protocolo de NF-e incompleto ou de outro ambiente.")
             proc = etree.Element(NFE + "nfeProc", nsmap={None:NFE[1:-1]}, versao="4.00")
             proc.append(root)
             proc.append(protocol)
-            return "autorizada", "NFC-e autorizada pela SEFAZ-MG.", etree.tostring(proc, encoding="UTF-8", xml_declaration=True)
-        message = (detail if detail is not None and not consult else ret).findtext(NFE + "xMotivo") or "Consulte a NFC-e."
+            return "autorizada", f"{label} autorizada pela SEFAZ-MG.", etree.tostring(proc, encoding="UTF-8", xml_declaration=True)
+        message = (detail if detail is not None and not consult else ret).findtext(NFE + "xMotivo") or f"Consulte a {label}."
+        if model == "55":
+            code = status if re.fullmatch(r"[0-9]{3}", status or "") else "indisponível"
+            if consult and status == "217":
+                return "ausente", "SEFAZ 217. O protocolo da NF-e ainda não foi localizado.", None
+            if not consult and detail is None and code in ("215", "225"):
+                return "rejeitada", f"SEFAZ {code}. XML do lote rejeitado pelo esquema da NF-e.", None
+            if (not consult and detail is not None and ret.findtext(NFE + "cStat") == "104"
+                    and detail.findtext(NFE + "tpAmb") == env and code != "indisponível"
+                    and code not in ("110", "204", "205", "218", "301", "302", "539", "999")
+                    and message.casefold().startswith("rejeição")):
+                return "rejeitada", f"SEFAZ {code}. NF-e rejeitada. Confira o código no emissor fiscal.", None
+            return "pendente", f"SEFAZ {code}. Autorização da NF-e sem confirmação. Consulte o protocolo.", None
         if consult and status == "217":
             return "ausente", message, None
         # Somente uma rejeição inequívoca do documento permite reconstruir seu conteúdo.

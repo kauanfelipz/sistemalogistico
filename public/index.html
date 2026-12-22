@@ -14,15 +14,30 @@
       <span>Over System<small>Electronics</small></span>
     </a>
     <nav aria-label="Menu">
-      <a href="#recepcao"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h5l2 3h4l2-3h5 M3 12l3-7h12l3 7v7H3z"/></svg>Recepção</a>
-      <a href="#clientes"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="8" r="4"/><path d="M3 21v-2a7 7 0 0 1 14 0v2 M17 5a4 4 0 0 1 0 7 M19 15a6 6 0 0 1 3 5"/></svg>Clientes</a>
-      <a href="#ordens"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5H5v16h14V5h-2 M9 3h6v4H9z M8 11h8 M8 15h6"/></svg>Ordens de serviço</a>
-      <a href="#produtos"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7l9-4 9 4-9 4z M3 7v10l9 4 9-4V7 M12 11v10"/></svg>Produtos e estoque</a>
-      <a href="#entradas"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10v10h16V10 M12 3v11 M8 10l4 4 4-4"/></svg>Entradas de estoque</a>
-      <a href="#vendas"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h3l2 11h10l3-8H7 M10 19h.01 M17 19h.01"/></svg>Vendas</a>
-      <a href="#faturamento"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 20h18 M5 16v-5h3v5z M11 16V8h3v8z M17 16V4h3v12z"/></svg>Faturamento</a>
-      <a href="#comissoes"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 19h18 M4 15l5-5 4 3 7-8 M15 5h5v5"/></svg>Comissões</a>
-      <a href="#fiscal"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h9l3 3v15H6z M14 3v5h4 M9 12h6 M9 16h6"/></svg>Fiscal</a>
+      <details class="nav-group" open>
+        <summary>Atendimento</summary>
+        <a href="#recepcao"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h5l2 3h4l2-3h5 M3 12l3-7h12l3 7v7H3z"/></svg>Recepção</a>
+        <a href="#clientes"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="8" r="4"/><path d="M3 21v-2a7 7 0 0 1 14 0v2 M17 5a4 4 0 0 1 0 7 M19 15a6 6 0 0 1 3 5"/></svg>Clientes</a>
+        <a href="#ordens"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5H5v16h14V5h-2 M9 3h6v4H9z M8 11h8 M8 15h6"/></svg>Ordens de serviço</a>
+      </details>
+      <details class="nav-group">
+        <summary>Estoque e vendas</summary>
+        <a href="#produtos"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7l9-4 9 4-9 4z M3 7v10l9 4 9-4V7 M12 11v10"/></svg>Produtos e estoque</a>
+        <a href="#entradas"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10v10h16V10 M12 3v11 M8 10l4 4 4-4"/></svg>Entradas de estoque</a>
+        <details class="nav-subgroup">
+          <summary>Vendas</summary>
+          <a href="#vendas/novo">Nova venda</a>
+          <a href="#vendas/historico">Histórico</a>
+          <a href="#vendas/orcamentos">Orçamentos</a>
+          <a href="#produtos/novo">Cadastrar produto</a>
+        </details>
+      </details>
+      <details class="nav-group">
+        <summary>Gestão</summary>
+        <a href="#faturamento"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 20h18 M5 16v-5h3v5z M11 16V8h3v8z M17 16V4h3v12z"/></svg>Faturamento</a>
+        <a href="#comissoes"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 19h18 M4 15l5-5 4 3 7-8 M15 5h5v5"/></svg>Comissões</a>
+        <a href="#fiscal"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h9l3 3v15H6z M14 3v5h4 M9 12h6 M9 16h6"/></svg>Fiscal</a>
+      </details>
     </nav>
     <div class="network-actions">
       <button class="secondary" id="accounts-open" hidden>Usuários e permissões</button>
@@ -340,7 +355,7 @@
           <p id="incoming-issuer" class="billing-help"></p>
           <button id="incoming-sync" type="button" disabled>Consultar NF-e recebidas</button>
           <form id="incoming-key-search" class="incoming-key-search">
-            <label>Chave de acesso da NF-e<input name="access_key" maxlength="64" autocomplete="off" spellcheck="false" required></label>
+            <label>Chave de acesso da NF-e<input name="access_key" maxlength="256" autocomplete="off" spellcheck="false" required></label>
             <button type="submit" class="secondary" disabled>Consultar pela chave</button>
           </form>
           <p id="incoming-sync-wait" class="billing-help" hidden></p>
@@ -753,6 +768,16 @@
         <p id="fiscal-ibs-test-date-help" class="billing-help">Até a véspera, as novas notas de homologação usam os tributos já cadastrados, sem os grupos de IBS/CBS. Na data escolhida, o teste passa a exigir os parâmetros de IBS/CBS. Em homologação, essa data tem prioridade sobre a antecipação na NFC-e.</p>
       </fieldset>
       <details class="fiscal-panel fiscal-setup-section">
+        <summary>NF-e 55 de mercadorias</summary>
+        <div class="fields">
+          <label>Série da NF-e 55<input name="nfe.serie" type="number" min="1" max="999" step="1"></label>
+          <label>Primeiro número<input name="nfe.primeiro_numero" type="number" min="1" max="999999999" step="1"></label>
+          <label>Regime tributário<select name="nfe.crt"><option value="">Selecione</option><option value="1">1 · Simples Nacional</option></select></label>
+          <label>CST de PIS<input name="nfe.pis_cst" maxlength="2" pattern="0[4-9]|49|99" inputmode="numeric" placeholder="49 ou 99" required></label>
+          <label>CST de COFINS<input name="nfe.cofins_cst" maxlength="2" pattern="0[4-9]|49|99" inputmode="numeric" placeholder="49 ou 99" required></label>
+        </div>
+      </details>
+      <details class="fiscal-panel fiscal-setup-section">
         <summary>NFC-e de vendas</summary>
         <div class="fields fiscal-codes">
           <label>Série da NFC-e<input name="nfce.serie" type="number" min="1" max="999" step="1"></label>
@@ -922,7 +947,54 @@
     <p id="sale-cancelled" role="status" hidden></p>
     <details class="fiscal-panel">
       <summary>Notas fiscais da venda</summary>
+      <form id="sale-nfe55" hidden>
+        <h3>NF-e de mercadoria · DANFE A4</h3>
+        <p class="issue-status" role="status"></p>
+        <fieldset data-nfe55-native>
+          <legend>Destinatário e operação</legend>
+          <div class="fields">
+            <label>CPF ou CNPJ<input name="dest_doc" maxlength="20" required></label>
+            <label>Nome ou razão social<input name="dest_name" maxlength="60" required></label>
+            <label>Indicador de IE<select name="dest_ind_ie" required><option value="">Selecione</option><option value="1">Contribuinte</option><option value="2">Isento</option><option value="9">Não contribuinte</option></select></label>
+            <label>Inscrição estadual<input name="dest_ie" maxlength="20"></label>
+            <label>CEP<input name="dest_cep" maxlength="9" required></label>
+            <label>UF<input name="dest_uf" maxlength="2" required></label>
+            <label>Município<input name="dest_city" maxlength="60" required></label>
+            <label>Código IBGE do município<input name="dest_ibge" maxlength="7" inputmode="numeric" pattern="[0-9]{7}" required></label>
+            <label>Logradouro<input name="dest_street" maxlength="60" required></label>
+            <label>Número<input name="dest_number" maxlength="60" required></label>
+            <label>Complemento<input name="dest_extra" maxlength="60"></label>
+            <label>Bairro<input name="dest_district" maxlength="60" required></label>
+            <label>Natureza da operação<input name="nature" maxlength="60" required></label>
+            <label>Destino<select name="operation" required><option value="">Selecione</option><option value="1">Interna (MG)</option><option value="2">Interestadual</option></select></label>
+            <label>Consumidor final<select name="final_consumer" required><option value="">Selecione</option><option value="1">Sim</option><option value="0">Não</option></select></label>
+            <label>Presença<select name="presence" required><option value="">Selecione</option><option value="1">Presencial no estabelecimento</option><option value="5">Presencial fora do estabelecimento</option><option value="2">Internet sem intermediador</option><option value="3">Teleatendimento sem intermediador</option><option value="9">Não presencial, sem intermediador</option></select></label>
+            <label>Modalidade de frete<select name="freight" required><option value="">Selecione</option><option value="9">Sem ocorrência de transporte</option><option value="0">Contratação pelo remetente</option><option value="1">Contratação pelo destinatário</option><option value="2">Contratação por terceiros</option><option value="3">Transporte próprio do remetente</option><option value="4">Transporte próprio do destinatário</option></select></label>
+            <label data-pix hidden>Tipo de Pix<select name="pix_type"><option value="">Selecione</option><option value="static">Chave Pix ou QR fixo</option><option value="dynamic">QR gerado para a venda</option></select></label>
+            <label data-other hidden>Descrição do pagamento<input name="payment_description" maxlength="60"></label>
+          </div>
+          <div class="fields" data-electronic hidden>
+            <label>Integração do pagamento<select name="integration"><option value="">Selecione</option><option value="1">Integrado</option><option value="2">Maquininha ou aplicativo separado</option></select></label>
+            <label>CNPJ da instituição de pagamento<input name="acquirer" maxlength="18"></label>
+            <label data-card-brand>Código da bandeira (opcional)<input name="brand" maxlength="2" inputmode="numeric" pattern="[0-9]{2}"></label>
+            <label><span data-authorization-label>Código de autorização do cartão</span><input name="authorization" maxlength="128"></label>
+          </div>
+          <div class="actions"><button type="submit">Emitir NF-e 55 e baixar DANFE</button></div>
+        </fieldset>
+        <details data-nfe55-upload>
+          <summary>Importar XML assinado</summary>
+          <div class="actions">
+            <label>XML assinado da NF-e 55<input type="file" name="xml" accept=".xml,text/xml,application/xml"></label>
+            <button type="button" class="secondary">Enviar XML assinado</button>
+          </div>
+        </details>
+        <div class="actions" data-nfe55-consult hidden>
+          <button type="button" class="secondary">Consultar autorização da NF-e 55</button>
+        </div>
+        <p class="notice" role="status" hidden></p>
+      </form>
       <form class="fiscal-issue" id="sale-issue">
+        <h3>NFC-e de balcão · Cupom fiscal</h3>
         <label>CPF na nota (opcional)<input name="cpf" maxlength="14"></label>
         <label data-pix hidden>Tipo de Pix
           <select name="pix_type" disabled>
@@ -949,7 +1021,7 @@
       <form id="sale-fiscal-form" class="fiscal-documents">
         <div class="fiscal-list" aria-live="polite"></div>
         <div class="actions">
-          <label>XML emitido<input type="file" name="xml" accept=".xml,text/xml,application/xml" required></label>
+          <label>XML já autorizado<input type="file" name="xml" accept=".xml,text/xml,application/xml" required></label>
           <button type="submit">Vincular XML</button>
         </div>
         <p class="notice" role="status" hidden></p>

@@ -1,2 +1,3 @@
 Pillow>=10
 PyNFSeNacionalGT==1.12.0
+BrazilFiscalReport==1.5.1

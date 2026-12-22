@@ -10,7 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = """
 acesso_rede armazenamento_loja assistente_os backup_loja certificado_fiscal comissoes
-configuracao_fiscal emissao_fiscal entradas_fiscais faturamento fiscal historico_fiscal
+configuracao_fiscal danfe_nfe emissao_fiscal entradas_fiscais faturamento fiscal historico_fiscal
 identidade impressora loja ordem_documento plataforma_loja relatorio_comissoes whatsapp_orcamento
 """.split()
 

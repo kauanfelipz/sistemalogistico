@@ -144,7 +144,7 @@ function fillFiscalCodes(form, codes) {
 function renderFiscalDocuments(form, documents) {
   const path = form.dataset.path;
   const labels = { "55": "NF-e", "65": "NFC-e", NFSe: "NFS-e" };
-  renderTable($(".fiscal-list", form), ["Documento", "Ambiente", "XML"], documents.map((entry) => {
+  renderTable($(".fiscal-list", form), ["Documento", "Ambiente", "Arquivos"], documents.map((entry) => {
     const endpoint = path + "/" + entry.id;
     const actions = node("div", undefined, "fiscal-file-actions");
     const download = node("a", "Baixar XML", "button secondary");
@@ -170,9 +170,43 @@ function renderFiscalDocuments(form, documents) {
       }
     });
     actions.append(download);
+    if (entry.model === "55" && path.startsWith("/sales/")) {
+      actions.append(button(entry.issued ? "Baixar DANFE A4" : "DANFE A4 do XML vinculado", async (event) => {
+        const control = event.currentTarget;
+        control.disabled = true;
+        try {
+          await downloadSaleDanfe(endpoint, entry.key);
+        } catch (error) {
+          if (form.dataset.path === path) notice(form, error.message, true);
+        } finally {
+          control.disabled = false;
+        }
+      }));
+    }
     if (!entry.issued) actions.append(remove);
-    return [labels[entry.model] + " nº " + entry.number, entry.environment === "1" ? "Produção" : "Homologação", actions];
+    const label = node("span", labels[entry.model] + " nº " + entry.number);
+    if (entry.model === "55" && !entry.issued && path.startsWith("/sales/")) {
+      label.append(node("small", "Autorização informada no XML", "commission-note"));
+    }
+    return [label, entry.environment === "1" ? "Produção" : "Homologação", actions];
   }), "Nenhum XML vinculado.");
+}
+
+async function downloadSaleDanfe(endpoint, key) {
+  const response = await fetch("/api" + endpoint + "/danfe");
+  if (response.status === 401) location.replace("/login");
+  if (!response.ok) {
+    const problem = await response.json().catch(() => ({}));
+    throw new Error(problem.error || "Não foi possível baixar o DANFE. Tente pelo histórico da venda.");
+  }
+  const url = URL.createObjectURL(await response.blob());
+  const file = document.createElement("a");
+  file.href = url;
+  file.download = key + "-nfe.pdf";
+  document.body.append(file);
+  file.click();
+  file.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function openFiscalDocuments(form, path, documents) {
@@ -199,6 +233,87 @@ function displayEmission(form, info) {
     (state === "configurar" ? "Reinicie o servidor com a versão de emissão fiscal." : "")].filter(Boolean).join(" · ");
   $("button[type=submit]", form).disabled = !["nova", "rejeitada", "ausente"].includes(state);
   $("[data-consult]", form).hidden = !["pendente", "ausente"].includes(state);
+}
+
+function displaySaleNfe55(form, info) {
+  form.hidden = !info;
+  form.dataset.environment = info?.environment || "";
+  form.dataset.state = info?.state || "";
+  const environment = info?.environment === "1" ? "Produção" : "Homologação";
+  const message = info?.message || "Confira o destinatário e a operação antes de emitir.";
+  $(".issue-status", form).textContent = info?.environment ? environment + " · " + message : message;
+  const canUpload = info?.state === "nova";
+  const canConsult = ["pendente", "ausente"].includes(info?.state);
+  $("[data-nfe55-native]", form).hidden = !canUpload;
+  $("[data-nfe55-native]", form).disabled = !canUpload;
+  $("[data-nfe55-upload]", form).hidden = !canUpload;
+  $("[data-nfe55-consult]", form).hidden = !canConsult;
+  form.elements.xml.disabled = !canUpload;
+}
+
+async function transmitSaleNfe55(form, action) {
+  if (form.dataset.busy || !form.dataset.environment) return;
+  const path = form.dataset.path;
+  const request = saleDetailRequest;
+  const environment = form.dataset.environment;
+  const xml = form.elements.xml.files[0];
+  const native = action === "montar";
+  const payload = native ? values(form) : xml;
+  if (native) delete payload.xml;
+  if (action === "emitir") {
+    if (!xml?.size || xml.size > 1000000) {
+      notice(form, "Selecione o XML assinado da NF-e 55, de até 1 MB.", true);
+      return;
+    }
+    const target = environment === "1" ? "PRODUÇÃO, com validade fiscal" : "homologação";
+    if (!confirm("Transmitir " + xml.name + " como NF-e 55 da venda " + path.split("/")[2] +
+        ", no valor de " + form.dataset.total + ", em " + target + "?")) return;
+  }
+  if (native) {
+    const target = environment === "1" ? "PRODUÇÃO, com validade fiscal" : "homologação";
+    if (!confirm("Emitir NF-e 55 para " + payload.dest_name + " pela venda " + path.split("/")[2] +
+        ", no valor de " + form.dataset.total + ", em " + target + "?")) return;
+  }
+  const current = () => request === saleDetailRequest && $("#sale-dialog").open;
+  const controls = form.querySelectorAll("button");
+  form.dataset.busy = "yes";
+  controls.forEach(control => control.disabled = true);
+  notice(form, "Aguardando retorno da SEFAZ…");
+  try {
+    const result = await api(path + "/nfe55/" + action + "?ambiente=" + environment, "POST",
+      action === "consultar" ? undefined : payload);
+    refreshFiscalTransactions();
+    if (!current()) return;
+    displaySaleNfe55(form, {...result, environment});
+    renderFiscalDocuments($("#sale-fiscal-form"), result.documents);
+    if (result.state === "autorizada") {
+      form.reset();
+      displayEmission($("#sale-issue"), {state: "vinculada", environment, message: "Esta venda já tem uma NF-e."});
+      const entry = result.documents.find(entry => entry.id === result.document_id);
+      if (entry && !result.pdf_error) {
+        notice(form, "NF-e autorizada. Preparando o download do DANFE A4…");
+        await downloadSaleDanfe(path + "/" + entry.id, entry.key);
+        if (current()) notice(form, "NF-e autorizada. O DANFE A4 também está no histórico da venda.");
+      } else {
+        notice(form, result.pdf_error || "NF-e autorizada. Confira os arquivos no histórico da venda.", Boolean(result.pdf_error));
+      }
+    } else if (["pendente", "ausente"].includes(result.state)) {
+      displayEmission($("#sale-issue"), {state: "nfe55_pendente", environment,
+        message: "Consulte o envio da NF-e 55 antes de emitir uma NFC-e."});
+      notice(form);
+    } else {
+      if ($("#sale-issue").dataset.state === "nfe55_pendente") {
+        displayEmission($("#sale-issue"), {state: "configurar", environment,
+          message: "Reabra a venda para atualizar a situação da NFC-e."});
+      }
+      notice(form, result.message, true);
+    }
+  } catch (error) {
+    if (current()) notice(form, error.message, true);
+  } finally {
+    form.dataset.busy = "";
+    controls.forEach(control => control.disabled = false);
+  }
 }
 
 function renderFiscalConfiguration(config) {
@@ -462,6 +577,15 @@ async function transmitFiscal(form, action) {
     displayEmission(form, { ...result, environment: input.environment });
     const documents = form.nextElementSibling;
     renderFiscalDocuments(documents, result.documents);
+    if (form.id === "sale-issue") {
+      const nfe55 = $("#sale-nfe55");
+      if (["autorizada", "pendente", "ausente"].includes(result.state)) {
+        displaySaleNfe55(nfe55, {environment: input.environment, state: "bloqueada",
+          message: "Confira o envio da NFC-e antes de emitir uma NF-e."});
+      } else if (result.state === "rejeitada" && nfe55.dataset.state === "bloqueada") {
+        displaySaleNfe55(nfe55, {environment: input.environment, state: "nova"});
+      }
+    }
     notice(form);
   } catch (error) {
     if (form.dataset.path === path) {
@@ -1128,6 +1252,17 @@ async function showSale(id, showNotes = false) {
       return row;
     }));
     openEmission($("#sale-issue"), sale, "/sales/" + id + "/fiscal");
+    const nfe55 = $("#sale-nfe55");
+    nfe55.reset();
+    nfe55.dataset.path = "/sales/" + id + "/fiscal";
+    nfe55.dataset.total = price(sale.total_cents);
+    nfe55.dataset.payment = sale.payment;
+    nfe55.elements.dest_ie.required = false;
+    $("[data-nfe55-upload]", nfe55).open = false;
+    syncSalePaymentFields(nfe55);
+    $("[data-other]", nfe55).hidden = sale.payment !== "Outro";
+    displaySaleNfe55(nfe55, sale.nfe55);
+    notice(nfe55);
     openFiscalDocuments($("#sale-fiscal-form"), "/sales/" + id + "/fiscal", sale.fiscal_documents);
     if (sale.cancelled_at) $(".actions", $("#sale-fiscal-form")).hidden = true;
     $("#sale-fiscal-form").closest("details").open = showNotes;
@@ -1639,6 +1774,13 @@ async function route() {
     if (anchor.hash === "#" + screen) anchor.setAttribute("aria-current", "page");
     else anchor.removeAttribute("aria-current");
   });
+  const activeLink = document.querySelector('nav a[aria-current="page"]');
+  document.querySelectorAll("nav .nav-group").forEach(group => {
+    if (group.contains(activeLink)) group.open = true;
+  });
+  document.querySelectorAll("nav .nav-subgroup").forEach(group => {
+    if (group.contains(activeLink)) group.open = true;
+  });
   $("#boot-error").hidden = true;
   if (screen !== "fiscal") {
     if ($("#fiscal-setup-dialog").open) $("#fiscal-setup-dialog").close();
@@ -1666,11 +1808,21 @@ async function route() {
   const isSalesQuote = screen === "vendas" && id === "orcamentos";
   if (screen === "vendas") {
     $("#sales-quotes").hidden = !isSalesQuote;
-    $("#sales-counter").hidden = isSalesQuote;
+    const salesCounter = $("#sales-counter");
+    salesCounter.hidden = isSalesQuote;
+    salesCounter.classList.toggle("sales-counter-single", id === "novo" || id === "historico");
+    $("#sales-counter").querySelector(".split > .card:first-child").hidden = id === "historico";
+    $("#sales-counter").querySelector(".split > .card:last-child").hidden = id === "novo";
     document.querySelectorAll("[data-sales-view]").forEach((a) => {
       if ((a.dataset.salesView === "quotes") === isSalesQuote) a.setAttribute("aria-current", "page");
       else a.removeAttribute("aria-current");
     });
+  }
+  if (screen === "produtos") {
+    const productScreen = $("#produtos");
+    productScreen.classList.toggle("products-create-only", id === "novo");
+    productForm.reset();
+    if (id === "novo") productForm.elements.name.focus();
   }
   try {
     if (screen === "recepcao") {
@@ -1818,6 +1970,19 @@ function init() {
     });
     $("[data-consult]", form).addEventListener("click", () => transmitFiscal(form, "consultar"));
   }
+  const nfe55 = $("#sale-nfe55");
+  nfe55.addEventListener("submit", event => {
+    event.preventDefault();
+    void transmitSaleNfe55(nfe55, "montar");
+  });
+  $("[data-nfe55-upload] button", nfe55).addEventListener("click", () => transmitSaleNfe55(nfe55, "emitir"));
+  nfe55.elements.dest_ind_ie.addEventListener("change", () => {
+    nfe55.elements.dest_ie.required = nfe55.elements.dest_ind_ie.value === "1";
+  });
+  for (const field of [nfe55.elements.integration, nfe55.elements.pix_type]) {
+    field.addEventListener("change", () => syncSalePaymentFields(nfe55));
+  }
+  $("[data-nfe55-consult] button", nfe55).addEventListener("click", () => transmitSaleNfe55(nfe55, "consultar"));
   for (const form of document.querySelectorAll(".fiscal-documents")) {
     handleSubmit(form, async ({ xml }) => {
       const path = form.dataset.path;
@@ -1828,6 +1993,12 @@ function init() {
           form.reset();
           renderFiscalDocuments(form, notes);
           notice(form, "XML vinculado.");
+          if (form.id === "sale-fiscal-form" && notes.some(entry => entry.environment === nfe55.dataset.environment)) {
+            const environment = nfe55.dataset.environment;
+            const state = {state: "vinculada", environment, message: "Esta venda já tem uma nota vinculada neste ambiente."};
+            displaySaleNfe55(nfe55, state);
+            displayEmission(saleIssue, state);
+          }
         }
         refreshFiscalTransactions();
       } catch (error) {
@@ -2279,8 +2450,9 @@ const incoming = (() => {
     const remaining = retryAt * 1000 - Date.now();
     const wait = $("#incoming-sync-wait");
     syncButton.disabled = !issuer || syncing || remaining > 0;
-    $("button[type=submit]", keyForm).disabled = syncButton.disabled;
+    $("button[type=submit]", keyForm).disabled = !issuer || syncing;
     view.querySelectorAll("[data-incoming-query-key]").forEach(control => { control.disabled = syncButton.disabled; });
+    view.querySelectorAll("[data-incoming-science]").forEach(control => { control.disabled = !issuer || syncing; });
     wait.hidden = remaining <= 0;
     if (remaining > 0) {
       wait.textContent = "Próxima consulta em " + time.format(new Date(retryAt * 1000)) + ".";
@@ -2314,12 +2486,19 @@ const incoming = (() => {
         : entry.fiscal_state === "disponivel" ? (entry.verified ? "Verificada na SEFAZ" : "XML importado · A confirmar") : states[entry.fiscal_state];
       let action = "—";
       if (entry.receipt_id) action = button("Ver entrada", () => openReceipt(entry.receipt_id));
-      else if (entry.fiscal_state === "disponivel" && !entry.verified) action = button("Verificar na SEFAZ", () => querySupplier(entry.access_key));
+      else if (entry.fiscal_state === "disponivel" && !entry.verified) {
+        action = button("Verificar na SEFAZ", () => querySupplier(entry.access_key));
+        action.dataset.incomingQueryKey = "";
+      }
       else if (entry.fiscal_state === "disponivel") action = button("Conferir itens", () => openNote(entry.id));
       else if (entry.has_xml) action = link("Baixar XML", "/api/entradas/notas/" + entry.id + "/xml");
       else if (entry.fiscal_state === "resumo") {
-        action = button("Consultar XML", () => querySupplier(entry.access_key));
-        action.dataset.incomingQueryKey = "";
+        const consult = button("Consultar XML", () => querySupplier(entry.access_key));
+        consult.dataset.incomingQueryKey = "";
+        const science = button("Registrar Ciência da Operação", () => acknowledgeSupplier(entry.id));
+        science.dataset.incomingScience = "";
+        action = node("div", "", "actions");
+        action.append(consult, science);
       }
       return [supplier, number, dateText(entry.issued_on), entry.amount_cents == null ? "—" : price(entry.amount_cents), state, action];
     }), "Nenhuma NF-e encontrada.");
@@ -2475,15 +2654,26 @@ const incoming = (() => {
     });
   }
 
-  async function querySupplier(accessKey = "") {
-    if (syncButton.disabled) return;
+  async function supplierAction(endpoint, payload, pending) {
+    if (!issuer || syncing) return;
     syncing = true;
     showSyncState();
-    notice(syncPanel, accessKey ? "Consultando a chave na SEFAZ…" : "Consultando NF-e recebidas…");
+    notice(syncPanel, pending);
     try {
-      const response = await api("/entradas/consultar", "POST", {access_key: accessKey});
+      const response = await api(endpoint, "POST", payload);
       notice(syncPanel, response.message, response.failed);
-      if (response.note_id) $("#incoming-search").elements.q.value = accessKey;
+      if (response.note_id) $("#incoming-search").elements.q.value = payload.access_key.replace(/\D/g, "");
+      if (response.download_url || response.download_xml) {
+        const download = response.download_url ? link("Baixar XML", response.download_url)
+          : button("Baixar XML", () => {
+            const url = URL.createObjectURL(new Blob([response.download_xml], {type: "application/xml"}));
+            const file = link("Baixar XML", url);
+            file.download = response.access_key + ".xml";
+            file.click();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+          });
+        $(".notice", syncPanel).append(" ", download);
+      }
     } catch (error) {
       notice(syncPanel, error.message, true);
     } finally {
@@ -2491,6 +2681,16 @@ const incoming = (() => {
       if (!view.hidden) await load(routeVersion, false).catch(error => notice(notesPanel, error.message, true));
       showSyncState();
     }
+  }
+
+  function querySupplier(accessKey = "") {
+    return supplierAction("/entradas/consultar", {access_key: accessKey},
+      accessKey ? "Localizando a NF-e pela chave…" : "Consultando NF-e recebidas…");
+  }
+
+  function acknowledgeSupplier(noteId) {
+    if (!confirm("Registrar Ciência da Operação em produção para esta NF-e? Este é um evento fiscal e não confirma o recebimento da mercadoria.")) return;
+    return supplierAction("/entradas/ciencia", {note_id: noteId, confirm: true}, "Registrando Ciência da Operação…");
   }
 
   function init() {
@@ -2543,12 +2743,7 @@ const incoming = (() => {
     syncButton.addEventListener("click", () => querySupplier());
     keyForm.addEventListener("submit", (event) => {
       event.preventDefault();
-      const accessKey = keyForm.elements.access_key.value.replace(/\s/g, "").toUpperCase();
-      if (!/^[0-9]{6}[A-Z0-9]{12}[0-9]{26}$/.test(accessKey) || accessKey.slice(20, 22) !== "55") {
-        notice(syncPanel, "Digite ou cole a chave de 44 caracteres de uma NF-e modelo 55.", true);
-        return;
-      }
-      void querySupplier(accessKey);
+      void querySupplier(keyForm.elements.access_key.value);
     });
   }
 

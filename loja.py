@@ -1,13 +1,14 @@
 import argparse
 import csv
 import json
+import logging
 import os
 import re
 import sqlite3
 import ssl
 import secrets
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import date, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -18,6 +19,7 @@ import acesso_rede as access
 import certificado_fiscal
 import comissoes
 import configuracao_fiscal
+import danfe_nfe
 import entradas_fiscais as entradas
 import faturamento
 import fiscal
@@ -519,8 +521,11 @@ def sale(db, sale_id):
     emission = result["emission"]
     environment = emission.get("environment")
     linked = any(doc["environment"] == environment for doc in result["fiscal_documents"])
+    result["nfe55"] = sale_nfe55_status(db, result)
     if linked and emission["state"] != "autorizada":
         emission.update(state="vinculada", message="Já existe um XML vinculado à venda neste ambiente.")
+    elif result["nfe55"]["state"] in ("pendente", "ausente"):
+        emission.update(state="nfe55_pendente", message="Consulte o envio da NF-e 55 antes de emitir uma NFC-e.")
     result["uses_current_fiscal_codes"] = emission["state"] in ("nova", "rejeitada", "configurar")
     result["lines"] = rows(
         db, """SELECT l.product_id, l.sku, l.name, l.quantity, l.price_cents, l.catalog_price_cents,
@@ -546,7 +551,7 @@ def cancel_sale(db, sale_id, data, username):
     fiscal_blocked = db.execute("""
         SELECT 1 FROM fiscal_documents WHERE sale_id=? AND environment='1'
         UNION ALL
-        SELECT 1 FROM fiscal_issues WHERE origin_id=? AND model='65' AND environment='1'
+        SELECT 1 FROM fiscal_issues WHERE origin_id=? AND model IN ('55','65') AND environment='1'
             AND state IN ('pendente', 'autorizada')
     """, (sale_id, sale_id)).fetchone()
     if fiscal_blocked:
@@ -1196,6 +1201,10 @@ def issue_note(database, origin, identifier, action, data, *, catalog=None):
                                   (model, env, identifier)).fetchone()
             if existing and existing["state"] == "autorizada":
                 return {"state": "autorizada", "message": existing["message"], "documents": record["fiscal_documents"]}
+            if model == "65" and db.execute("""SELECT 1 FROM fiscal_issues WHERE model='55' AND origin_id=?
+                                               AND environment=? AND state IN ('pendente','autorizada')""",
+                                            (identifier, env)).fetchone():
+                raise Problem("Esta venda tem uma NF-e modelo 55 registrada. Confira esse envio antes de emitir NFC-e.", 409)
             if any(d["environment"] == env and (d["model"] == model or (model == "65" and d["model"] == "55"))
                    for d in record["fiscal_documents"]):
                 raise Problem("Já existe uma nota deste tipo vinculada ao registro neste ambiente.", 409)
@@ -1275,6 +1284,138 @@ def issue_note(database, origin, identifier, action, data, *, catalog=None):
             return {"state": state, "message": message[:2000], "documents": docs}
 
 
+def native_nfe55(db, cfg, issuer, credential, sale_id, environment, form, catalog):
+    config = cfg.get("nfe")
+    if not isinstance(config, dict):
+        raise Problem("Configure a série e o primeiro número da NF-e 55 em Fiscal → Configurar emissão.")
+    series, first = config.get("serie"), config.get("primeiro_numero")
+    if type(series) is not int or type(first) is not int or not 1 <= series <= 999 or not 1 <= first <= 999999999:
+        raise Problem("Confira a série e o primeiro número da NF-e 55 em Fiscal → Configurar emissão.")
+    last_issue = db.execute("""SELECT MAX(number) FROM fiscal_issues
+                              WHERE model='55' AND environment=? AND issuer=? AND series=?""",
+                            (environment, issuer, series)).fetchone()[0] or 0
+    last_document = db.execute("""SELECT MAX(CAST(substr(key,26,9) AS INTEGER)) FROM fiscal_documents
+                                  WHERE model='55' AND environment=? AND substr(key,7,14)=?
+                                  AND substr(key,23,3)=?""", (environment, issuer, f"{series:03}")).fetchone()[0] or 0
+    number = max(first, last_issue + 1, last_document + 1)
+    if number > 999999999:
+        raise Problem("A numeração desta série da NF-e 55 foi esgotada.")
+    record = sale(db, sale_id)
+    if catalog is not None:
+        attach_catalog(db, catalog)
+        skus = dict(db.execute("""SELECT l.product_id,COALESCE(NULLIF(c.loja_sku,''),'#' || c.id)
+                                 FROM sale_lines l JOIN products p ON p.id=l.product_id
+                                 JOIN catalog.produtos c ON c.id=p.bot_product_id WHERE l.sale_id=?""", (sale_id,)))
+        for line in record["lines"]:
+            line["fiscal_profile_sku"] = skus.get(line["product_id"], line["sku"])
+    try:
+        return emissao.goods_xml(cfg, credential, record, form, series, number, now(), model="55")
+    except ValueError as error:
+        if isinstance(error, fiscal.FiscalError):
+            raise
+        raise Problem("Não foi possível montar ou assinar a NF-e. Confira os dados fiscais e o certificado A1.") from None
+
+
+def issue_nfe55(database, sale_id, environment, *, signed=None, form=None, catalog=None, actor="CLI local"):
+    """Envia um XML 55 preparado pelo emissor ou consulta o snapshot de um envio anterior."""
+    action = "Emitir NF-e 55"
+    target = f"venda:{sale_id}/ambiente:{environment}"
+    with fiscal_lock(database):
+        cfg = emissao.settings()
+        if environment != emissao.ENV[cfg["ambiente"]]:
+            raise Problem("O ambiente informado difere da configuração de emissão.", 409)
+        issuer = emissao.issuer_cnpj(cfg)
+        consult = signed is None and form is None
+        with connect(database, write=True) as db:
+            record = one(db, """SELECT s.id,s.total_cents,c.cancelled_at FROM sales s LEFT JOIN sale_cancellations c
+                                ON c.sale_id=s.id WHERE s.id=?""", (sale_id,), "Venda não encontrada.")
+            existing = db.execute("""SELECT i.*, d.xml AS authorized_xml FROM fiscal_issues i
+                                     LEFT JOIN fiscal_documents d ON d.id=i.document_id
+                                     WHERE i.model='55' AND i.environment=? AND i.origin_id=?""",
+                                  (environment, sale_id)).fetchone()
+            if existing and issuer != existing["issuer"]:
+                raise Problem("O CNPJ configurado difere do CNPJ do envio original.", 409)
+            if existing and existing["state"] == "autorizada":
+                authorized = existing["authorized_xml"]
+                document_id = existing["document_id"]
+                if authorized is None:
+                    raise Problem("O registro autorizado está sem XML vinculado. Confira o histórico fiscal.", 409)
+                message = existing["message"]
+            else:
+                authorized = None
+                if consult and not existing:
+                    raise Problem("Ainda não há envio de NF-e 55 para esta venda neste ambiente.", 404)
+                if not consult and existing and existing["state"] == "rejeitada":
+                    raise Problem("O XML assinado rejeitado está preservado. Corrija a nota no emissor fiscal e vincule o XML após a autorização.", 409)
+                if not consult and (existing or record["cancelled_at"]):
+                    raise Problem("A venda está cancelada ou já tem envio de NF-e 55. Consulte o protocolo do envio existente.", 409)
+                if consult:
+                    signed = existing["signed"]
+                if form is not None and db.execute("""
+                    SELECT 1 FROM fiscal_documents WHERE environment=? AND sale_id=?
+                    UNION ALL
+                    SELECT 1 FROM fiscal_issues WHERE model='65' AND environment=? AND origin_id=?
+                        AND state IN ('pendente','autorizada')
+                    """, (environment, sale_id, environment, sale_id)).fetchone():
+                    raise Problem("Esta venda já tem nota vinculada ou envio de NFC-e neste ambiente.", 409)
+                credential = certificado_fiscal.load(database, cfg)
+                certificado_fiscal.ensure_valid(certificado_fiscal.inspect(credential, issuer))
+                if form is not None:
+                    signed = native_nfe55(db, cfg, issuer, credential, sale_id, environment, form, catalog)
+                key, series, number = emissao.signed_nfe55(
+                    signed, issuer, environment, sale_total=None if consult else record["total_cents"])
+                if not consult and db.execute("""
+                    SELECT 1 FROM fiscal_documents WHERE environment=? AND (sale_id=? OR key=?)
+                    UNION ALL
+                    SELECT 1 FROM fiscal_issues WHERE environment=? AND model IN ('55','65') AND
+                        ((origin_id=? AND state IN ('pendente','autorizada'))
+                         OR (model='55' AND issuer=? AND series=? AND number=?))
+                    """, (environment, sale_id, key, environment, sale_id, issuer, series, number)).fetchone():
+                    raise Problem("Já existe nota, envio ou numeração fiscal vinculada neste ambiente.", 409)
+                if not consult:
+                    db.execute("""INSERT INTO fiscal_issues(model,environment,issuer,series,number,origin_id,signed,state,message)
+                                  VALUES ('55',?,?,?,?,?,?,'pendente','Envio iniciado. Consulte o protocolo.')""",
+                               (environment, issuer, series, number, sale_id, signed))
+                    db.execute("INSERT INTO security_audit(actor,action,target,result) VALUES (?,?,?,?)",
+                               (actor, action, target, "iniciada"))
+
+        if authorized is None:
+            import requests
+
+            try:
+                state, message, authorized = emissao.send(cfg, credential, "55", signed, consult)
+                if authorized is not None:
+                    note = fiscal.parse_document(authorized)
+                    if (note["model"], note["environment"], note["key"]) != ("55", environment, key):
+                        raise fiscal.FiscalError("A NF-e autorizada diverge do XML enviado.")
+            except (fiscal.FiscalError, OSError, ValueError, requests.RequestException):
+                state, authorized = "pendente", None
+                message = "Sem confirmação da NF-e pela SEFAZ. Confira a conexão e o certificado A1 e consulte o protocolo."
+            with connect(database, write=True) as db:
+                document_id = None
+                if authorized is not None:
+                    docs = fiscal.attach_document(db, "sales", sale_id, authorized)
+                    document_id = next(doc["id"] for doc in docs if doc["key"] == key and doc["environment"] == environment)
+                if state in ("autorizada", "rejeitada"):
+                    db.execute("""UPDATE security_audit SET result=?
+                                  WHERE action=? AND target=? AND result='iniciada'""",
+                               (state, action, target))
+                if existing and existing["state"] == "rejeitada" and state not in ("autorizada", "rejeitada"):
+                    state, message = "rejeitada", existing["message"]
+                recorded_state = "pendente" if state == "ausente" else state
+                db.execute("""UPDATE fiscal_issues SET state=?, message=?, document_id=?
+                              WHERE model='55' AND origin_id=? AND environment=?""",
+                           (recorded_state, message, document_id, sale_id, environment))
+            if authorized is None:
+                return {"state": state, "message": message}
+    # A transação já preservou a autorização e o XML antes de escrever os arquivos.
+    try:
+        files = danfe_nfe.export_authorized(authorized, Path(database).parent / "nfe")
+    except fiscal.FiscalError as error:
+        files = {"xml_path": None, "pdf_path": None, "pdf_error": str(error)}
+    return {"state": "autorizada", "message": message, "document_id": document_id, **files}
+
+
 def fiscal_status(db, model, identifier):
     try:
         cfg = emissao.settings()
@@ -1283,10 +1424,28 @@ def fiscal_status(db, model, identifier):
         return {"message": str(error), "state": "configurar"}
     row = db.execute("SELECT state,message FROM fiscal_issues WHERE model=? AND origin_id=? AND environment=?",
                      (model, identifier, env)).fetchone()
-    if row is None and not emissao.model_configured(cfg, model):
+    if row is None and model != "55" and not emissao.model_configured(cfg, model):
         return {"environment": env, "state": "configurar",
                 "message": "Cadastre a série e o primeiro número deste tipo de nota em Fiscal → Configurar emissão."}
     return {"environment": env, **(dict(row) if row else {"state": "nova", "message": ""})}
+
+
+def sale_nfe55_status(db, sale):
+    status = fiscal_status(db, "55", sale["id"])
+    if sale["cancelled_at"] and status["state"] == "nova":
+        return {**status, "state": "cancelada", "message": "Venda cancelada."}
+    environment = status.get("environment")
+    if status["state"] in ("nova", "rejeitada"):
+        for doc in sale["fiscal_documents"]:
+            if doc["environment"] == environment:
+                model = "NF-e" if doc["model"] == "55" else "NFC-e"
+                return {**status, "state": "vinculada", "message": f"Esta venda já tem uma {model} neste ambiente."}
+        existing = db.execute("""SELECT 1 FROM fiscal_issues WHERE origin_id=? AND model='65'
+                                 AND environment=? AND state IN ('pendente','autorizada')""",
+                              (sale["id"], environment)).fetchone()
+        if existing:
+            return {**status, "state": "bloqueada", "message": "Confira o envio da NFC-e antes de emitir uma NF-e."}
+    return status
 
 
 def supplier_destination(*, required=False):
@@ -1299,52 +1458,147 @@ def supplier_destination(*, required=False):
 
 
 def sync_supplier_notes(database, access_key=None):
+    if access_key is not None:
+        access_key = entradas.normalize_query_key(access_key)
     with fiscal_lock(database):
         cfg = emissao.settings()
         destination = emissao.issuer_cnpj(cfg)
+        environment = entradas.distribution_environment(cfg)
         with connect(database) as db:
-            state = db.execute("SELECT last_nsu,retry_at FROM supplier_sync WHERE destination=?", (destination,)).fetchone()
-        if state and state["retry_at"] > now().timestamp():
-            resume = datetime.fromtimestamp(state["retry_at"], TZ).strftime("%d/%m às %H:%M")
-            raise Problem(f"A próxima consulta à SEFAZ estará disponível em {resume}.", 429)
-        cursor = state["last_nsu"] if state else 0
+            if access_key and access_key[6:20] == destination:
+                return local_issued_nfe(db, access_key, environment)
+        if environment != "1":
+            raise Problem("Configure a distribuição DF-e em produção para consultar NF-e reais de compra.", 409)
+        entradas.author_uf(cfg)
+        checked_at = int(now().timestamp())
+        try:
+            with connect(database) as db:
+                supplier_cursor(db, destination, checked_at)
+            credential = certificado_fiscal.load(database, cfg)
+            certificado_fiscal.ensure_valid(certificado_fiscal.inspect(credential, destination))
+        except fiscal.FiscalError as error:
+            with connect(database, write=True) as db:
+                save_supplier_query_result(db, destination, str(error), failed=True)
+            raise
+        with connect(database, write=True) as db:
+            checked_at = int(now().timestamp())
+            cursor = supplier_cursor(db, destination, checked_at)
+            if access_key:
+                reserve_supplier_key_query(db, destination, checked_at)
+            # Preserve o bloqueio se o processo cair após enviar a consulta.
+            db.execute("""INSERT INTO supplier_sync(destination,last_nsu,retry_at) VALUES (?,?,?)
+                          ON CONFLICT(destination) DO UPDATE SET retry_at=excluded.retry_at""",
+                       (destination, cursor, checked_at + entradas.WAIT_SECONDS + 1))
+        try:
+            result = entradas.request_batch(cfg, credential, destination, cursor, access_key=access_key)
+        except fiscal.FiscalError as error:
+            with connect(database, write=True) as db:
+                retry_at = int(now().timestamp()) + entradas.WAIT_SECONDS + 1
+                db.execute("UPDATE supplier_sync SET retry_at=max(retry_at,?) WHERE destination=?", (retry_at, destination))
+                save_supplier_query_result(db, destination, str(error), failed=True)
+            raise
+
+        message = supplier_query_message(result, access_key)
+        if result.status == "656" and result.cursor > cursor:
+            message += (" O cursor foi sincronizado com o último NSU da SEFAZ. Para recuperar documentos de lotes "
+                        "anteriores que não apareceram na loja, consulte pela chave ou importe o XML do fornecedor.")
+        if not result.unreadable:
+            cursor = result.cursor
+        retry_at = int(now().timestamp()) + entradas.WAIT_SECONDS + 1 if result.wait or result.unreadable else 0
+        failed = bool(result.unreadable or result.status not in ("137", "138") or
+                      (access_key and not (result.notes or result.other_xml)))
+        found_note = None
+        with connect(database, write=True) as db:
+            for note in result.notes:
+                identifier = entradas.save_note(db, note, from_sefaz=True)
+                if access_key:
+                    found_note = identifier
+            for key, state in result.blocks.items():
+                entradas.block_note(db, destination, key, state)
+            db.execute("UPDATE supplier_sync SET last_nsu=?,retry_at=? WHERE destination=?", (cursor, retry_at, destination))
+            save_supplier_query_result(db, destination, message, failed=failed)
+        response = {"message": message, "failed": failed, "note_id": found_note,
+                    "cstat": result.status, "ult_nsu": cursor, "max_nsu": result.maximum}
+        if result.other_xml:
+            response["download_xml"] = result.other_xml.decode("utf-8")
+            response["access_key"] = access_key
+        return response
+
+
+def supplier_cursor(db, destination, checked_at):
+    state = db.execute("SELECT last_nsu,retry_at FROM supplier_sync WHERE destination=?", (destination,)).fetchone()
+    if state and state["retry_at"] > checked_at:
+        resume = datetime.fromtimestamp(state["retry_at"], TZ).strftime("%d/%m às %H:%M")
+        raise Problem(f"A próxima consulta à SEFAZ estará disponível em {resume}.", 429)
+    return state["last_nsu"] if state else 0
+
+
+def local_issued_nfe(db, access_key, environment):
+    document = db.execute("""SELECT id,sale_id,order_id FROM fiscal_documents
+                             WHERE key=? AND environment=? AND model='55'""",
+                          (access_key, environment)).fetchone()
+    if document is None:
+        other = db.execute("SELECT 1 FROM fiscal_documents WHERE key=? AND model='55'", (access_key,)).fetchone()
+        if other:
+            raise Problem("A NF-e de saída está salva em outro ambiente fiscal.", 409)
+        raise Problem("A NF-e de saída ainda não está no histórico fiscal local. Vincule o XML ao registro.", 404)
+    origin, identifier = ("sales", document["sale_id"]) if document["sale_id"] else ("orders", document["order_id"])
+    return {"message": "NF-e de saída encontrada no histórico fiscal local.", "failed": False, "note_id": None,
+            "download_url": f"/api/{origin}/{identifier}/fiscal/{document['id']}"}
+
+
+SCIENCE_PATH = "/api/entradas/ciencia"
+
+
+def acknowledge_supplier_note(database, identifier, username):
+    action = "POST " + SCIENCE_PATH
+    with fiscal_lock(database):
+        cfg = emissao.settings()
+        if entradas.distribution_environment(cfg) != "1":
+            raise Problem("Configure o DF-e em produção para registrar Ciência da Operação.", 409)
+        destination = emissao.issuer_cnpj(cfg)
+        with connect(database) as db:
+            note = entradas.note_detail(db, destination, identifier)
+            if note["fiscal_state"] != "resumo" or note["xml"] is not None:
+                raise Problem("A Ciência da Operação está disponível apenas para uma NF-e recebida como resumo.", 409)
+            previous = db.execute("""SELECT result FROM security_audit WHERE action=? AND target=?
+                                     AND (result='iniciada' OR result LIKE 'registrada %') ORDER BY id DESC LIMIT 1""",
+                                  (action, str(identifier))).fetchone()
+        if previous:
+            if previous["result"] == "iniciada":
+                raise Problem("Há um envio de Ciência da Operação sem confirmação local. Confira no Portal da NF-e antes de qualquer reenvio.", 409)
+            return {"message": "A Ciência da Operação já foi registrada. Consulte o XML quando o horário permitir.", "failed": False}
+        key = entradas.normalize_query_key(note["access_key"])
         credential = certificado_fiscal.load(database, cfg)
         certificado_fiscal.ensure_valid(certificado_fiscal.inspect(credential, destination))
-        total = unreadable = 0
-        found_note = None
-        for _ in range(1 if access_key else 3):
-            checked_at = int(now().timestamp())
-            with connect(database, write=True) as db:
-                if access_key:
-                    reserve_supplier_key_query(db, destination, checked_at)
-                # Uma queda após o envio pode deixar o avanço da consulta indeterminado.
-                db.execute("""INSERT INTO supplier_sync(destination,last_nsu,retry_at) VALUES (?,?,?)
-                              ON CONFLICT(destination) DO UPDATE SET retry_at=excluded.retry_at""",
-                           (destination, cursor, checked_at + 60))
-            try:
-                result = entradas.request_batch(cfg, credential, destination, cursor, access_key=access_key)
-            except fiscal.FiscalError as error:
-                with connect(database, write=True) as db:
-                    save_supplier_query_result(db, destination, str(error), failed=True)
-                raise
-            cursor = result.cursor
-            total += result.documents
-            unreadable += result.unreadable
-            retry_at = int(now().timestamp()) + entradas.WAIT_SECONDS + 1 if result.wait else 0
-            failed = result.status not in ("137", "138")
-            message = supplier_query_message(result, access_key, total, unreadable, failed)
-            with connect(database, write=True) as db:
-                for note in result.notes:
-                    identifier = entradas.save_note(db, note, from_sefaz=True)
-                    if access_key:
-                        found_note = identifier
-                for key, state in result.blocks.items():
-                    entradas.block_note(db, destination, key, state)
-                db.execute("UPDATE supplier_sync SET last_nsu=?,retry_at=? WHERE destination=?", (cursor, retry_at, destination))
-                save_supplier_query_result(db, destination, message, failed=failed)
-            if access_key or result.wait or result.notes or failed:
-                break
-        return {"message": message, "failed": failed, "note_id": found_note}
+        event = entradas.signed_science_event(credential, destination, key, now())
+        with connect(database, write=True) as db:
+            audit_id = db.execute("INSERT INTO security_audit(actor,action,target,result) VALUES (?,?,?,'iniciada')",
+                                  (username, action, str(identifier))).lastrowid
+        try:
+            code = entradas.send_science_event(cfg, credential, event, key)
+        except fiscal.FiscalError as error:
+            raise Problem(f"{error} O resultado permanece pendente. Confira o evento no Portal da NF-e.", error.status) from None
+        if code in ("108", "109", "999"):
+            raise Problem(f"SEFAZ {code}. O resultado permanece pendente. Confira o evento no Portal da NF-e.", 502)
+        accepted = code in ("135", "136", "573")
+        with connect(database, write=True) as db:
+            outcome = "registrada" if accepted else "rejeitada"
+            db.execute("UPDATE security_audit SET result=? WHERE id=?", (f"{outcome} {code}", audit_id))
+            if accepted:
+                retry_at = int(now().timestamp()) + entradas.WAIT_SECONDS + 1
+                db.execute("""INSERT INTO supplier_sync(destination,retry_at) VALUES (?,?)
+                              ON CONFLICT(destination) DO UPDATE SET retry_at=max(supplier_sync.retry_at,excluded.retry_at)""",
+                           (destination, retry_at))
+        messages = {
+            "135": "Ciência da Operação registrada. Aguarde uma hora para consultar o XML novamente.",
+            "136": "Ciência registrada sem vínculo com a NF-e. Aguarde uma hora e consulte o XML ou confira o evento no Portal da NF-e.",
+            "573": "A SEFAZ já registrou este evento. Aguarde uma hora para consultar o XML.",
+            "596": "Ciência da Operação apresentada após o prazo.",
+            "650": "A NF-e está cancelada ou denegada.",
+            "655": "Já existe manifestação final do destinatário para esta NF-e.",
+        }
+        return {"message": f"SEFAZ {code}. " + messages.get(code, "Ciência da Operação rejeitada."), "failed": not accepted}
 
 
 def reserve_supplier_key_query(db, destination, checked_at):
@@ -1365,27 +1619,38 @@ def save_supplier_query_result(db, destination, message, *, failed):
                (destination, int(now().timestamp()), message, failed))
 
 
-def supplier_query_message(result, access_key, total, unreadable, failed):
+def supplier_query_message(result, access_key):
     prefix = f"SEFAZ {result.status}. "
-    if failed:
+    if result.status not in ("137", "138"):
         return prefix + result.message
+    wait = " Aguarde uma hora antes da próxima consulta." if result.wait else ""
+    if result.status == "137":
+        message = "Nenhum documento localizado."
+        if access_key:
+            message += " Confira a chave, o ambiente, a autorização para o CNPJ e a janela de 90 dias."
+        return prefix + message + wait
+    if result.unreadable:
+        return (prefix + f"{result.unreadable} documento(s) não puderam ser lidos. "
+                "O cursor foi preservado. Aguarde uma hora antes da próxima consulta.")
+    if result.other_xml:
+        return prefix + "XML disponível para o CNPJ autorizado." + wait
     full = sum(note["xml"] is not None for note in result.notes)
-    if access_key and result.status == "137":
-        return prefix + "Nenhuma NF-e ficou disponível para essa chave e o CNPJ consultado."
-    if access_key and not full and result.notes:
-        return prefix + "A NF-e apareceu como resumo. Importe o XML completo para conferir os produtos."
+    if access_key:
+        if not result.notes:
+            return prefix + (result.message or "Nenhum XML ou resumo para a chave solicitada.") + wait
+        if not full:
+            return prefix + ("A NF-e apareceu como resumo. Importe o XML completo ou registre explicitamente "
+                             "a Ciência da Operação antes de consultar o XML novamente.") + wait
     summaries = len(result.notes) - full
-    others = total - len(result.notes) - unreadable
+    others = result.documents - len(result.notes)
     message = prefix + f"NF-e completas: {full}. Resumos: {summaries}."
     if others:
         message += f" Eventos ou documentos fora das compras: {others}."
-    if unreadable:
-        message += f" Arquivos que não puderam ser lidos: {unreadable}."
-    if result.wait:
-        message += " A distribuição atingiu o último lote disponível. Aguarde o horário indicado."
-    elif not access_key:
+    if not access_key and result.maximum is not None:
+        message += f" ultNSU {result.cursor} de maxNSU {result.maximum}."
+    if not result.wait and not access_key:
         message += " Ainda há lotes disponíveis para a próxima consulta."
-    return message
+    return message + wait
 
 
 def register_stock_receipt(db, data, username):
@@ -1617,6 +1882,16 @@ class Handler(BaseHTTPRequestHandler):
                 if note["xml"] is None:
                     raise Problem("O XML completo desta NF-e ainda está indisponível.", 404)
                 return self.respond(200, note["xml"], "application/xml", note["access_key"] + ".xml")
+            nfe55_match = re.fullmatch(r"/api/sales/([1-9][0-9]{0,14})/fiscal/nfe55/(emitir|montar|consultar)", path.path)
+            if self.command == "POST" and nfe55_match:
+                return self.handle_nfe55(int(nfe55_match[1]), nfe55_match[2], path.query, user["username"])
+            danfe = re.fullmatch(r"/api/sales/([1-9][0-9]{0,14})/fiscal/([1-9][0-9]{0,14})/danfe", path.path)
+            if self.command == "GET" and danfe:
+                with connect(self.server.database) as db:
+                    record = one(db, "SELECT key,xml FROM fiscal_documents WHERE sale_id=? AND id=? AND model='55'",
+                                 (int(danfe[1]), int(danfe[2])), "NF-e modelo 55 não encontrada para esta venda.")
+                pdf = danfe_nfe.pdf_bytes(record["xml"])
+                return self.respond(200, pdf, "application/pdf", record["key"] + "-nfe.pdf")
             fiscal_match = re.fullmatch(r"/api/(sales|orders)/([1-9][0-9]{0,14})/fiscal(?:/([1-9][0-9]{0,14}))?", path.path)
             if fiscal_match:
                 return self.handle_fiscal(*fiscal_match.groups())
@@ -1716,11 +1991,16 @@ class Handler(BaseHTTPRequestHandler):
                                     catalog=self.server.catalog_database if issue[1] == "sales" else None)
                 status = 200
             elif self.command == "POST" and path.path == "/api/entradas/consultar":
-                key = string(data, "access_key", "A chave de acesso", 64).upper()
-                key = re.sub(r"\s+", "", key)
-                if key and not entradas.key_model_55(key):
-                    raise Problem("Informe a chave de acesso de 44 caracteres de uma NF-e modelo 55.")
+                key = data.get("access_key", "")
+                if not isinstance(key, str):
+                    raise Problem("Informe a chave de acesso da NF-e em texto.")
                 result = sync_supplier_notes(self.server.database, key or None)
+                status = 200
+            elif self.command == "POST" and path.path == SCIENCE_PATH:
+                identifier = data.get("note_id")
+                if data.get("confirm") is not True or type(identifier) is not int or not 1 <= identifier < 10**15:
+                    raise Problem("Selecione um resumo e confirme o envio da Ciência da Operação.")
+                result = acknowledge_supplier_note(self.server.database, identifier, user["username"])
                 status = 200
             elif self.command == "POST" and print_match:
                 result = print_order(self.server.database, int(print_match[1]), data)
@@ -1758,6 +2038,7 @@ class Handler(BaseHTTPRequestHandler):
                 if isinstance(result, dict) and "fiscal" not in user["permissions"]:
                     result.pop("fiscal_documents", None)
                     result.pop("emission", None)
+                    result.pop("nfe55", None)
                 if isinstance(result, dict) and "comissoes" not in user["permissions"]:
                     result.pop("commission_cents", None)
                     for line in result.get("lines", []):
@@ -1781,6 +2062,34 @@ class Handler(BaseHTTPRequestHandler):
             with connect(self.server.database, write=True) as db:
                 db.execute("UPDATE security_audit SET target=?,result=? WHERE id=?", (target, outcome, audit_id))
         self.respond(status, json.dumps(result, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+
+    def handle_nfe55(self, sale_id, action, query, actor):
+        if self.headers.get("Origin") != self.origin():
+            raise Problem("A origem da solicitação não é permitida.", 403)
+        environment = parse_qs(query).get("ambiente")
+        if environment not in (["1"], ["2"]):
+            raise Problem("Informe o ambiente de emissão da NF-e.")
+        signed = self.read_fiscal_xml() if action == "emitir" else None
+        form = None
+        if action == "montar":
+            if self.headers.get_content_type() != "application/json":
+                raise Problem("Envie os dados fiscais em JSON.", 415)
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 1 <= length <= 32000:
+                    raise ValueError()
+                form = json.loads(self.rfile.read(length))
+            except (ValueError, RecursionError):
+                raise Problem("Dados fiscais inválidos.") from None
+            if not isinstance(form, dict):
+                raise Problem("Confira os dados fiscais da venda.")
+        result = issue_nfe55(self.server.database, sale_id, environment[0], signed=signed, form=form,
+                             catalog=getattr(self.server, "catalog_database", None), actor=actor)
+        with connect(self.server.database) as db:
+            documents = fiscal.documents(db, "sales", sale_id)
+        payload = {name: result[name] for name in ("state", "message", "document_id", "pdf_error") if name in result}
+        payload["documents"] = documents
+        return self.respond(200, json.dumps(payload, ensure_ascii=False).encode(), "application/json; charset=utf-8")
 
     def read_fiscal_xml(self):
         if self.headers.get("Origin") not in (None, self.origin()):
@@ -1806,7 +2115,8 @@ class Handler(BaseHTTPRequestHandler):
         xml = None
         if self.command == "POST" and document_id is None:
             xml = self.read_fiscal_xml()
-        with connect(self.server.database, write=write) as db:
+        lock = fiscal_lock(self.server.database) if write else nullcontext()
+        with lock, connect(self.server.database, write=write) as db:
             column = fiscal.origin_column(origin)
             if self.command == "GET" and document_id is not None:
                 record = one(db, f"SELECT key, xml FROM fiscal_documents WHERE id = ? AND {column} = ?",
@@ -1815,6 +2125,9 @@ class Handler(BaseHTTPRequestHandler):
             if xml is not None:
                 if origin == "sales" and db.execute("SELECT 1 FROM sale_cancellations WHERE sale_id=?", (identifier,)).fetchone():
                     raise Problem("A venda está cancelada. O vínculo de novos XMLs está desabilitado.", 409)
+                if origin == "sales" and db.execute("""SELECT 1 FROM fiscal_issues WHERE model='55' AND origin_id=?
+                                                       AND state='pendente'""", (identifier,)).fetchone():
+                    raise Problem("Esta venda tem um envio de NF-e 55 pendente. Consulte o protocolo antes de vincular XML.", 409)
                 result = fiscal.attach_document(db, origin, identifier, xml)
             elif self.command == "DELETE" and document_id is not None:
                 if db.execute("SELECT 1 FROM fiscal_issues WHERE document_id=?", (int(document_id),)).fetchone():
@@ -1845,7 +2158,43 @@ def main():
                         default=None,
                         help="Banco do Messenger Bot que compartilha produtos e estoque")
     parser.add_argument("--abrir", action="store_true", help="Abrir o navegador ao iniciar")
+    fiscal_commands = parser.add_mutually_exclusive_group()
+    fiscal_commands.add_argument("--consultar-dfe-uma-vez", action="store_true",
+                                 help="Consultar um lote DF-e com o cursor e a trava do banco da loja")
+    fiscal_commands.add_argument("--emitir-nfe55", type=Path, metavar="XML",
+                                 help="Transmitir uma NF-e 55 assinada e vinculá-la à venda informada")
+    fiscal_commands.add_argument("--consultar-nfe55", action="store_true",
+                                 help="Consultar o protocolo do XML 55 já enviado para a venda informada")
+    parser.add_argument("--venda-nfe55", type=int, metavar="ID")
+    parser.add_argument("--ambiente-nfe55", choices=sorted(emissao.ENV))
     args = parser.parse_args()
+    logging.basicConfig(level=logging.WARNING)
+    logging.getLogger("entradas_fiscais").setLevel(logging.INFO)
+    nfe55_command = args.emitir_nfe55 is not None or args.consultar_nfe55
+    if nfe55_command and (not args.venda_nfe55 or args.venda_nfe55 < 1 or not args.ambiente_nfe55):
+        parser.error("Informe --venda-nfe55 e --ambiente-nfe55.")
+    if not nfe55_command and (args.venda_nfe55 is not None or args.ambiente_nfe55):
+        parser.error("Use --venda-nfe55 e --ambiente-nfe55 com um comando de NF-e 55.")
+    if args.consultar_dfe_uma_vez or nfe55_command:
+        if not args.database.is_file():
+            parser.error("Informe o arquivo SQLite já inicializado da loja.")
+        try:
+            if args.consultar_dfe_uma_vez:
+                result = sync_supplier_notes(args.database)
+                failed = result["failed"]
+            else:
+                signed = None
+                if args.emitir_nfe55:
+                    with args.emitir_nfe55.open("rb") as file:
+                        signed = file.read(fiscal.MAX_XML_BYTES + 1)
+                result = issue_nfe55(args.database, args.venda_nfe55, emissao.ENV[args.ambiente_nfe55], signed=signed)
+                failed = result["state"] != "autorizada" or bool(result.get("pdf_error"))
+        except (Problem, fiscal.FiscalError) as error:
+            parser.exit(1, f"{error}\n")
+        except (OSError, sqlite3.Error):
+            parser.exit(1, "Não foi possível acessar o arquivo ou o banco fiscal informado.\n")
+        print(json.dumps(result, ensure_ascii=False))
+        raise SystemExit(int(failed))
     catalogo_local = os.name == "nt" and args.catalog_database is None and not os.getenv("BOT_DB_PATH")
     if args.catalog_database is None:
         args.catalog_database = (args.database.parent / "produtos.db" if catalogo_local

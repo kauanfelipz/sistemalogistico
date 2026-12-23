@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 import acesso_rede as access
+import cep_ibge
 import certificado_fiscal
 import comissoes
 import configuracao_fiscal
@@ -209,23 +210,70 @@ def order(db, order_id):
     return entry
 
 
+def migrate_customers_address(db):
+    columns = {row["name"] for row in db.execute("PRAGMA table_info(customers)")}
+    for name in ("cep", "street", "number", "extra", "district", "city", "uf", "ibge"):
+        if name not in columns:
+            db.execute(f"ALTER TABLE customers ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
+
+
+def _compose_address(street, number, extra, district, city, uf, cep):
+    parts = []
+    if street:
+        parts.append(", ".join(filter(None, [street, number, extra])))
+    if district:
+        parts.append(district)
+    if city or uf:
+        parts.append("/".join(filter(None, [city, uf])))
+    if cep and len(cep) == 8:
+        parts.append(f"CEP {cep[:5]}-{cep[5:]}")
+    return " · ".join(parts)[:250]
+
+
 def customer_record(db, customer_id):
-    return one(db, "SELECT id,name,phone,customer_doc,address,revision FROM customers WHERE id=?",
+    return one(db, """SELECT id,name,phone,customer_doc,address,
+                             cep,street,number,extra,district,city,uf,ibge,revision
+                      FROM customers WHERE id=?""",
                (customer_id,), "Cliente não encontrado.")
 
 
 def save_customer(db, data, customer_id=None):
-    fields = (string(data, "name", "o nome do cliente", 100, required=True),
-              string(data, "phone", "o telefone", 35), string(data, "customer_doc", "o CPF/CNPJ", 30),
-              string(data, "address", "o endereço", 250))
+    name = string(data, "name", "o nome do cliente", 100, required=True)
+    phone = string(data, "phone", "o telefone", 35)
+    doc = string(data, "customer_doc", "o CPF/CNPJ", 30)
+    cep = re.sub(r"[.\s-]", "", string(data, "cep", "o CEP", 9))
+    if cep and not re.fullmatch(r"[0-9]{8}", cep):
+        raise Problem("Informe um CEP válido com 8 dígitos numéricos.")
+    street = string(data, "street", "o logradouro", 60)
+    number = string(data, "number", "o número do endereço", 60)
+    extra = string(data, "extra", "o complemento", 60)
+    district = string(data, "district", "o bairro", 60)
+    city = string(data, "city", "o município", 60)
+    uf = string(data, "uf", "a UF", 2).upper()
+    if uf and uf not in cep_ibge.UF_CODES:
+        raise Problem("Informe uma sigla de UF válida.")
+    ibge = re.sub(r"\s", "", string(data, "ibge", "o código IBGE do município", 7))
+    if ibge:
+        ibge = cep_ibge.validar_codigo_ibge(ibge, uf)
+    elif uf and city:
+        resolved = cep_ibge.resolver_municipio_ibge(uf, city)
+        if resolved:
+            ibge = resolved["ibge"]
+            city = resolved["municipio"]
+    address = string(data, "address", "o endereço", 250)
+    if not address and any((street, district, city, uf, cep)):
+        address = _compose_address(street, number, extra, district, city, uf, cep)
+    fields = (name, phone, doc, address, cep, street, number, extra, district, city, uf, ibge)
     if customer_id is None:
         key = string(data, "request_key", "a chave do cadastro", 80, required=True)
-        db.execute("""INSERT INTO customers(name,phone,customer_doc,address,request_key)
-                      VALUES(?,?,?,?,?) ON CONFLICT(request_key) DO NOTHING""", (*fields, key))
+        db.execute("""INSERT INTO customers(name,phone,customer_doc,address,cep,street,number,extra,district,city,uf,ibge,request_key)
+                      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(request_key) DO NOTHING""", (*fields, key))
         customer_id = db.execute("SELECT id FROM customers WHERE request_key=?", (key,)).fetchone()[0]
     else:
         revision = integer(data, "revision", "A revisão", 1)
-        if not db.execute("""UPDATE customers SET name=?,phone=?,customer_doc=?,address=?,revision=revision+1
+        if not db.execute("""UPDATE customers
+                             SET name=?,phone=?,customer_doc=?,address=?,cep=?,street=?,number=?,extra=?,
+                                 district=?,city=?,uf=?,ibge=?,revision=revision+1
                              WHERE id=? AND revision=?""", (*fields, customer_id, revision)).rowcount:
             raise Problem("Cadastro alterado em outra tela. Reabra o cliente antes de salvar.", 409)
     return customer_record(db, customer_id)
@@ -458,6 +506,11 @@ def save_product(db, data, product_id=None):
     description = string(data, "description", "a descrição do produto", 5000, required=True)
     condition = choice(data, "condition", "a condição do produto", ("novo", "usado"))
     codes = fiscal.validate_codes(data["fiscal_codes"], fiscal.PRODUCT_CODES) if "fiscal_codes" in data else None
+    product_fiscal = fiscal.validate_product_fiscal(data)
+    if product_fiscal.get("tax_profile"):
+        cfg = emissao.read_settings(emissao.settings_path(), allow_missing=True)
+        if not emissao.find_tax_profile(cfg, product_fiscal["tax_profile"]):
+            raise Problem("O perfil tributário selecionado não existe na configuração fiscal.")
     values = (sku, name, description, condition, price, stock)
     if sku and db.execute(
         "SELECT 1 FROM catalog.produtos WHERE loja_sku = ? AND id IS NOT ?", (sku, product_id),
@@ -477,16 +530,30 @@ def save_product(db, data, product_id=None):
         if not result.rowcount:
             raise Problem("O preço está abaixo do mínimo interno cadastrado.", 409)
     item = product(db, product_id)
+    local_id = local_product_id(db, item)
     if "cost_cents" in data:
         cost = data["cost_cents"]
         if cost is not None:
             cost = integer(data, "cost_cents", "O custo em centavos", 0)
         if cost != item["cost_cents"]:
-            db.execute("UPDATE products SET cost_cents = ? WHERE id = ?", (cost, local_product_id(db, item)))
+            db.execute("UPDATE products SET cost_cents = ? WHERE id = ?", (cost, local_id))
             item["cost_cents"] = cost
+    if "stock_minimum" in data:
+        minimum = data["stock_minimum"]
+        if minimum is not None:
+            minimum = integer(data, "stock_minimum", "O limite de estoque baixo", 0)
+        if minimum != item["stock_minimum"]:
+            db.execute("UPDATE products SET stock_minimum = ? WHERE id = ?", (minimum, local_id))
+            item["stock_minimum"] = minimum
     if codes is not None and codes != item["fiscal_codes"]:
-        db.execute("UPDATE products SET fiscal_codes = ? WHERE id = ?", (json.dumps(codes), local_product_id(db, item)))
+        db.execute("UPDATE products SET fiscal_codes = ? WHERE id = ?", (json.dumps(codes), local_id))
         item["fiscal_codes"] = codes
+    if product_fiscal:
+        updates = {col: val for col, val in product_fiscal.items() if val != item.get(col, "")}
+        if updates:
+            assignments = ", ".join(f"{col} = ?" for col in updates)
+            db.execute(f"UPDATE products SET {assignments} WHERE id = ?", (*updates.values(), local_id))
+            item.update(updates)
     return item
 
 
@@ -530,16 +597,28 @@ def sale(db, sale_id):
     result["lines"] = rows(
         db, """SELECT l.product_id, l.sku, l.name, l.quantity, l.price_cents, l.catalog_price_cents,
                     l.discount_cents, l.cost_cents,
-                    CASE WHEN ? THEN COALESCE(p.fiscal_codes, l.fiscal_codes) ELSE l.fiscal_codes END AS fiscal_codes, e.rate,
-                    e.amount_cents AS commission_cents, e.voided_at
+                    CASE WHEN ? THEN COALESCE(p.fiscal_codes, l.fiscal_codes) ELSE l.fiscal_codes END AS fiscal_codes,
+                    CASE WHEN ? THEN COALESCE(p.tax_profile, '') ELSE '' END AS prod_tax_profile,
+                    CASE WHEN ? THEN COALESCE(p.origem, '') ELSE '' END AS prod_origem,
+                    CASE WHEN ? THEN COALESCE(p.gtin, '') ELSE '' END AS prod_gtin,
+                    CASE WHEN ? THEN COALESCE(p.unidade_comercial, '') ELSE '' END AS prod_unidade,
+                    CASE WHEN ? THEN COALESCE(p.cest, '') ELSE '' END AS prod_cest,
+                    e.rate, e.amount_cents AS commission_cents, e.voided_at
                 FROM sale_lines l LEFT JOIN products p ON p.id=l.product_id
                 LEFT JOIN commission_entries e
                     ON e.sale_id = l.sale_id AND e.product_id = l.product_id
                 WHERE l.sale_id = ? ORDER BY l.name""",
-        (result["uses_current_fiscal_codes"], sale_id),
+        ((result["uses_current_fiscal_codes"],) * 6) + (sale_id,),
     )
     for line in result["lines"]:
-        line["fiscal_codes"] = json.loads(line["fiscal_codes"])
+        codes = json.loads(line["fiscal_codes"])
+        line["fiscal_codes"] = codes
+        use_live = result["uses_current_fiscal_codes"]
+        line["tax_profile"] = (line.pop("prod_tax_profile") if use_live else "") or codes.get("tax_profile", "")
+        line["origem"] = (line.pop("prod_origem") if use_live else "") or codes.get("origem", "")
+        line["gtin"] = (line.pop("prod_gtin") if use_live else "") or codes.get("gtin", "")
+        line["unidade_comercial"] = (line.pop("prod_unidade") if use_live else "") or codes.get("unidade_comercial", "")
+        line["cest"] = (line.pop("prod_cest") if use_live else "") or codes.get("cest", "")
     return result
 
 
@@ -640,12 +719,16 @@ def register_sale(db, data):
         line_discount = next_allocated - allocated
         allocated = next_allocated
         ledger_id = local_product_id(db, item)
+        line_snapshot = dict(item["fiscal_codes"])
+        for col in fiscal.PRODUCT_FISCAL_FIELDS:
+            if item.get(col):
+                line_snapshot[col] = item[col]
         db.execute(
             """INSERT INTO sale_lines (sale_id, product_id, sku, name, quantity, price_cents,
                                        catalog_price_cents, discount_cents, cost_cents, fiscal_codes)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (sale_id, ledger_id, item["sku"] or f'#{item["id"]}', item["name"], quantity,
-             unit_price, item["price_cents"], line_discount, item["cost_cents"], json.dumps(item["fiscal_codes"])),
+             unit_price, item["price_cents"], line_discount, item["cost_cents"], json.dumps(line_snapshot)),
         )
         db.execute(
             "UPDATE catalog.produtos SET estoque = estoque - ? WHERE id = ?",
@@ -1002,10 +1085,33 @@ def manage_accounts(db, method, data):
 def dispatch(db, method, path, query, data):
     if method == "GET":
         if path == "/api/config":
+            cfg_safe = emissao.read_settings(emissao.settings_path(), allow_missing=True)
+            raw_profiles = cfg_safe.get("perfis_tributarios")
+            profiles = [
+                {"id": p["id"], "nome": p["nome"], "tipo": p.get("tipo", "mercadoria"),
+                 "icms_code": p.get("icms_code", "")}
+                for p in (raw_profiles if isinstance(raw_profiles, list) else [])
+                if isinstance(p, dict) and p.get("id") and p.get("nome")
+            ]
+            issuer_uf = str((cfg_safe.get("emitente") or {}).get("uf") or "MG").strip().upper()
             return {"today": now().date().isoformat(), "stages": STAGES, "payments": PAYMENTS,
                     "store": {"name": NOME_LOJA, "suffix": COMPLEMENTO_LOJA},
                     "quote_card_limit": MAX_CARD_INSTALLMENTS,
+                    "tax_profiles": profiles,
+                    "issuer_uf": issuer_uf if issuer_uf in cep_ibge.UF_CODES else "MG",
                     "commission_rates": [{"rate": rate, "label": label} for rate, label in comissoes.RATE_LABELS.items()]}
+        if path == "/api/ibge/resolver":
+            uf = query.get("uf", [""])[0]
+            municipio = query.get("municipio", [""])[0]
+            if len(uf) > cep_ibge.MAX_UF_LEN or len(municipio) > cep_ibge.MAX_MUNICIPIO_LEN:
+                raise Problem("Informe uma UF (2 letras) e um município válidos.")
+            achado = cep_ibge.resolver_municipio_ibge(uf, municipio)
+            if not achado:
+                raise Problem("Município não localizado no catálogo local do IBGE.", 404)
+            return achado
+        if path == "/api/fiscal/produtos-pendentes":
+            cfg_local = emissao.read_settings(emissao.settings_path(), allow_missing=True)
+            return produtos_fiscais_pendentes(db, cfg_local)
         if path == "/api/orders":
             search = query.get("q", [""])[0].strip()[:150]
             stage = query.get("stage", [""])[0]
@@ -1022,8 +1128,9 @@ def dispatch(db, method, path, query, data):
             counts = dict(db.execute("SELECT stage, COUNT(*) FROM orders GROUP BY stage"))
             return [{"stage": stage, "count": counts.get(stage, 0)} for stage in STAGES]
         if path == "/api/customers":
-            return rows(db, """SELECT id,name,phone,customer_doc,address,revision FROM customers
-                               ORDER BY name COLLATE NOCASE,id""")
+            return rows(db, """SELECT id,name,phone,customer_doc,address,
+                                      cep,street,number,extra,district,city,uf,ibge,revision
+                               FROM customers ORDER BY name COLLATE NOCASE,id""")
         if path == "/api/products":
             items = rows(db, CATALOG_PRODUCTS + " ORDER BY nome COLLATE NOCASE, p.id")
             for item in items:
@@ -1698,8 +1805,9 @@ def register_stock_receipt(db, data, username):
         if note and (number not in source or number in seen):
             raise Problem("Os itens da entrada precisam pertencer à NF-e, sem repetir a mesma linha.")
         seen.add(number)
+        src = source.get(number)
         if data_line.get("product_id") is None:
-            item = create_receipt_product(db, data_line, source.get(number), quantity, cost)
+            item = create_receipt_product(db, data_line, src, quantity, cost)
         else:
             item = product(db, integer(data_line, "product_id", "O código interno do produto", 1, 2**53 - 1))
             if item["stock"] + quantity > 999_999_999:
@@ -1707,6 +1815,8 @@ def register_stock_receipt(db, data, username):
             db.execute("UPDATE catalog.produtos SET estoque=estoque+? WHERE id=?", (quantity, item["id"]))
             if data_line.get("update_cost") is True and cost is not None:
                 db.execute("UPDATE products SET cost_cents=? WHERE id=?", (cost, local_product_id(db, item)))
+            if src:
+                aplicar_dados_fiscais_xml(db, item, src, overwrite=bool(data_line.get("update_fiscal") is True))
         db.execute("""INSERT INTO stock_receipt_items(receipt_id,line,product_id,name,quantity,cost_cents)
                       VALUES (?,?,?,?,?,?)""", (receipt_id, number, local_product_id(db, item), item["name"], quantity, cost))
     db.execute("INSERT INTO security_audit(actor,action,target,result) VALUES (?,?,?,?)",
@@ -1714,14 +1824,180 @@ def register_stock_receipt(db, data, username):
     return {"id": receipt_id}
 
 
+def aplicar_dados_fiscais_xml(db, item, source, *, overwrite=False):
+    """Preenche origem, gtin, unidade_comercial, ncm e cest do produto a partir da NF-e de compra.
+    Nunca copia CFOP, CSOSN, CST, PIS ou COFINS da entrada para a saída."""
+    local_id = local_product_id(db, item)
+    codes = dict(item.get("fiscal_codes") or {})
+    updates = {}
+    xml_ncm = str(source.get("ncm") or "").strip()
+    if re.fullmatch(r"[0-9]{8}", xml_ncm) and (overwrite or not codes.get("ncm")):
+        codes["ncm"] = xml_ncm
+        db.execute("UPDATE products SET fiscal_codes=? WHERE id=?", (json.dumps(codes), local_id))
+        item["fiscal_codes"] = codes
+    xml_origem = str(source.get("origem") or "").strip()
+    if re.fullmatch(r"[0-8]", xml_origem) and (overwrite or not item.get("origem")):
+        updates["origem"] = xml_origem
+    xml_gtin = str(source.get("gtin") or "").strip().upper()
+    if (xml_gtin == "SEM GTIN" or re.fullmatch(r"(?:[0-9]{8}|[0-9]{12,14})", xml_gtin)) and (overwrite or not item.get("gtin")):
+        updates["gtin"] = xml_gtin
+    xml_unit = str(source.get("unidade_comercial") or source.get("unit") or "").strip().upper()[:6]
+    if xml_unit and (overwrite or not item.get("unidade_comercial")):
+        updates["unidade_comercial"] = xml_unit
+    xml_cest = str(source.get("cest") or "").strip()
+    if re.fullmatch(r"[0-9]{7}", xml_cest) and (overwrite or not item.get("cest")):
+        updates["cest"] = xml_cest
+    if updates:
+        assignments = ", ".join(f"{col}=?" for col in updates)
+        db.execute(f"UPDATE products SET {assignments} WHERE id=?", (*updates.values(), local_id))
+        item.update(updates)
+    return updates
+
+
 def create_receipt_product(db, data, source, quantity, cost):
     name = string(data, "name", "o nome do produto", 100, required=True)
     sku = string(data, "sku", "o código interno do produto", 40)
     price = integer(data, "price_cents", "O preço de venda em centavos", 1)
-    ncm = source["ncm"] if source else ""
-    codes = {"ncm": ncm} if re.fullmatch(r"[0-9]{8}", ncm) else {}
-    return save_product(db, {"sku": sku, "name": name, "price_cents": price, "stock": quantity,
-                             "cost_cents": cost, "fiscal_codes": codes})
+    payload = {"sku": sku, "name": name, "price_cents": price, "stock": quantity, "cost_cents": cost}
+    if source:
+        ncm = str(source.get("ncm") or "").strip()
+        payload["fiscal_codes"] = {"ncm": ncm} if re.fullmatch(r"[0-9]{8}", ncm) else {}
+        origem = str(source.get("origem") or "").strip()
+        if re.fullmatch(r"[0-8]", origem):
+            payload["origem"] = origem
+        gtin = str(source.get("gtin") or "").strip().upper()
+        if gtin == "SEM GTIN" or re.fullmatch(r"(?:[0-9]{8}|[0-9]{12,14})", gtin):
+            payload["gtin"] = gtin
+        unit = str(source.get("unidade_comercial") or source.get("unit") or "").strip().upper()[:6]
+        if unit:
+            payload["unidade_comercial"] = unit
+        cest = str(source.get("cest") or "").strip()
+        if re.fullmatch(r"[0-9]{7}", cest):
+            payload["cest"] = cest
+    return save_product(db, payload)
+
+
+def migrar_produtos_nfce(db, cfg_path=None):
+    """Copia de forma segura e idempotente os dados de nfce.produtos (fiscal.json) para a tabela products."""
+    path = Path(cfg_path) if cfg_path is not None else emissao.settings_path()
+    cfg = emissao.read_settings(path, allow_missing=True)
+    legacy = (cfg.get("nfce") or {}).get("produtos")
+    if not isinstance(legacy, dict) or not legacy:
+        return {"migrados": [], "ja_preenchidos": [], "nao_encontrados": []}
+    catalog_rows = rows(db, CATALOG_PRODUCTS)
+    by_code = {}
+    for row in catalog_rows:
+        if row["sku"]:
+            by_code[fiscal.normalizar_sku(row["sku"])] = row
+        by_code[f"#{row['id']}"] = row
+    migrados, ja_preenchidos, nao_encontrados = [], [], []
+    for raw_sku, entry in legacy.items():
+        if not isinstance(entry, dict):
+            continue
+        key = fiscal.normalizar_sku(raw_sku)
+        item = by_code.get(key)
+        if not item:
+            nao_encontrados.append(str(raw_sku))
+            continue
+        updates = {}
+        raw_origem = str(entry.get("origem") or "").strip()
+        if not item["origem"] and re.fullmatch(r"[0-8]", raw_origem):
+            updates["origem"] = raw_origem
+        raw_gtin = str(entry.get("gtin") or "").strip().upper()
+        if not item["gtin"] and (raw_gtin == "SEM GTIN" or re.fullmatch(r"(?:[0-9]{8}|[0-9]{12,14})", raw_gtin)):
+            updates["gtin"] = raw_gtin
+        raw_unit = str(entry.get("unidade") or "").strip().upper()[:6]
+        if not item["unidade_comercial"] and raw_unit:
+            updates["unidade_comercial"] = raw_unit
+        raw_cest = re.sub(r"[.\s-]", "", str(entry.get("cest") or "").strip())
+        if not item["cest"] and re.fullmatch(r"[0-9]{7}", raw_cest):
+            updates["cest"] = raw_cest
+        if updates:
+            local_id = local_product_id(db, item)
+            assignments = ", ".join(f"{col}=?" for col in updates)
+            db.execute(f"UPDATE products SET {assignments} WHERE id=?", (*updates.values(), local_id))
+            migrados.append({"sku": raw_sku, "product_id": item["id"], "campos": sorted(updates.keys())})
+        else:
+            ja_preenchidos.append(str(raw_sku))
+    return {"migrados": migrados, "ja_preenchidos": ja_preenchidos, "nao_encontrados": nao_encontrados}
+
+
+def produtos_fiscais_pendentes(db, cfg):
+    """Lista produtos ativos que ainda precisam de dados fiscais obrigatórios para emissão."""
+    items = rows(db, CATALOG_PRODUCTS + " ORDER BY nome COLLATE NOCASE, p.id")
+    legacy = (cfg.get("nfce") or {}).get("produtos") or {}
+    pending = []
+    for item in items:
+        codes = json.loads(item["fiscal_codes"])
+        profile = emissao.find_tax_profile(cfg, item["tax_profile"])
+        sku_key = item["sku"] or f"#{item['id']}"
+        old = legacy.get(sku_key) or {}
+        missing = []
+        if not codes.get("ncm"):
+            missing.append("NCM")
+        if not profile and not (codes.get("cfop") and codes.get("icms_code")):
+            missing.append("Perfil Tributário")
+        origem = item["origem"] or str(old.get("origem") or "").strip()
+        gtin = item["gtin"] or str(old.get("gtin") or "").strip()
+        unidade = item["unidade_comercial"] or str(old.get("unidade") or "").strip()
+        cest = item["cest"] or str(old.get("cest") or "").strip()
+        icms = (profile.get("icms_code") if profile else "") or codes.get("icms_code", "")
+        if not origem:
+            missing.append("Origem (0 a 8)")
+        if not gtin:
+            missing.append("GTIN / SEM GTIN")
+        if not unidade:
+            missing.append("Unidade")
+        if icms == "500" and not cest:
+            missing.append("CEST (exigido para ICMS-ST)")
+        if missing:
+            pending.append({
+                "id": item["id"],
+                "sku": item["sku"] or f"#{item['id']}",
+                "name": item["name"],
+                "stock": item["stock"],
+                "missing": missing,
+                "safe_defaults_available": not (item["origem"] and item["gtin"] and item["unidade_comercial"]),
+            })
+    return {"total_produtos": len(items), "pendentes": pending}
+
+
+def aplicar_padrao_seguro_produtos(db, data, username):
+    """Aplica apenas padrões seguros (origem=0, gtin=SEM GTIN, unidade=UN) nos campos vazios.
+    Nunca inventa NCM, CEST, CFOP, CSOSN ou CST."""
+    if data.get("confirm") is not True:
+        raise Problem("Confirme a aplicação dos padrões seguros antes de continuar.")
+    ids = data.get("product_ids")
+    if ids is not None and (not isinstance(ids, list) or not all(type(x) is int and x > 0 for x in ids)):
+        raise Problem("Lista de produtos inválida.")
+    items = rows(db, CATALOG_PRODUCTS)
+    if ids is not None:
+        id_set = set(ids)
+        items = [item for item in items if item["id"] in id_set]
+    atualizados = 0
+    for item in items:
+        updates = {}
+        if not item["origem"]:
+            updates["origem"] = "0"
+        if not item["gtin"]:
+            updates["gtin"] = "SEM GTIN"
+        if not item["unidade_comercial"]:
+            updates["unidade_comercial"] = "UN"
+        if updates:
+            local_id = local_product_id(db, item)
+            assignments = ", ".join(f"{col}=?" for col in updates)
+            db.execute(f"UPDATE products SET {assignments} WHERE id=?", (*updates.values(), local_id))
+            atualizados += 1
+    if ids is not None:
+        escopo = "ids:" + ",".join(str(x) for x in ids[:20])
+        if len(ids) > 20:
+            escopo += ",..."
+        target = f"{escopo};atualizados:{atualizados}"[:160]
+    else:
+        target = f"geral;atualizados:{atualizados}"
+    db.execute("INSERT INTO security_audit(actor,action,target,result) VALUES (?,?,?,?)",
+               (username, "POST /api/fiscal/produtos-padrao-seguro", target, "concluída"))
+    return {"atualizados": atualizados}
 
 
 def print_order(database, order_id, data):
@@ -1888,10 +2164,11 @@ class Handler(BaseHTTPRequestHandler):
             danfe = re.fullmatch(r"/api/sales/([1-9][0-9]{0,14})/fiscal/([1-9][0-9]{0,14})/danfe", path.path)
             if self.command == "GET" and danfe:
                 with connect(self.server.database) as db:
-                    record = one(db, "SELECT key,xml FROM fiscal_documents WHERE sale_id=? AND id=? AND model='55'",
-                                 (int(danfe[1]), int(danfe[2])), "NF-e modelo 55 não encontrada para esta venda.")
-                pdf = danfe_nfe.pdf_bytes(record["xml"])
-                return self.respond(200, pdf, "application/pdf", record["key"] + "-nfe.pdf")
+                    record = one(db, "SELECT key,xml,model FROM fiscal_documents WHERE sale_id=? AND id=? AND model IN ('55','65')",
+                                 (int(danfe[1]), int(danfe[2])), "Documento fiscal não encontrado para esta venda.")
+                pdf = danfe_nfe.pdf_bytes(record["xml"], record["model"])
+                suffix = "-nfe.pdf" if record["model"] == "55" else "-nfce.pdf"
+                return self.respond(200, pdf, "application/pdf", record["key"] + suffix)
             fiscal_match = re.fullmatch(r"/api/(sales|orders)/([1-9][0-9]{0,14})/fiscal(?:/([1-9][0-9]{0,14}))?", path.path)
             if fiscal_match:
                 return self.handle_fiscal(*fiscal_match.groups())
@@ -1926,6 +2203,10 @@ class Handler(BaseHTTPRequestHandler):
             write = self.command != "GET"
             certificate_route = path.path == "/api/fiscal/certificado"
             setup_route = path.path == "/api/fiscal/configuracao"
+            bulk_fiscal_route = path.path in (
+                "/api/fiscal/produtos-padrao-seguro",
+                "/api/fiscal/migrar-produtos-nfce",
+            )
             can_edit_fiscal = bool(local and user and user["admin"])
             if setup_route and not can_edit_fiscal:
                 raise Problem("A configuração fiscal está disponível ao administrador no computador da loja.", 403)
@@ -1933,7 +2214,8 @@ class Handler(BaseHTTPRequestHandler):
                 origin = self.origin()
                 if certificate_route and not local:
                     raise Problem("Troque o certificado no navegador do computador que executa a loja.", 403)
-                if self.headers.get("Origin") not in ((origin,) if certificate_route or setup_route else (None, origin)):
+                strict_origin = certificate_route or setup_route or bulk_fiscal_route
+                if self.headers.get("Origin") not in ((origin,) if strict_origin else (None, origin)):
                     raise Problem("A origem da solicitação não é permitida.", 403)
                 if self.headers.get_content_type() != "application/json":
                     raise Problem("Envie os dados em JSON.", 415)
@@ -2008,10 +2290,29 @@ class Handler(BaseHTTPRequestHandler):
             elif self.command == "POST" and draft_match:
                 result = draft_order(self.server.database, int(draft_match[1]), data, self.server.gemini)
                 status = 200
+            elif self.command == "GET" and re.fullmatch(r"/api/cep/[^/]+", path.path):
+                cep_value = path.path.removeprefix("/api/cep/")
+                result = cep_ibge.buscar_cep(cep_value, actor=user["username"])
+                status = 200
+            elif self.command == "POST" and bulk_fiscal_route:
+                if path.path == "/api/fiscal/migrar-produtos-nfce" and not (local and user["admin"]):
+                    raise Problem("Execute a migração como administrador no computador da loja.", 403)
+                with fiscal_lock(self.server.database), connect(
+                    self.server.database, write=True, catalog=self.server.catalog_database
+                ) as db:
+                    if path.path == "/api/fiscal/produtos-padrao-seguro":
+                        result = aplicar_padrao_seguro_produtos(db, data, user["username"])
+                    else:
+                        result = migrar_produtos_nfce(db)
+                        target = f"migrados:{len(result['migrados'])},nao_encontrados:{len(result['nao_encontrados'])}"
+                        db.execute("INSERT INTO security_audit(actor,action,target,result) VALUES (?,?,?,?)",
+                                   (user["username"], "POST /api/fiscal/migrar-produtos-nfce", target, "concluída"))
+                status = 200
             else:
                 uses_catalog = (
                     path.path == "/api/products"
                     or path.path.startswith("/api/products/")
+                    or path.path == "/api/fiscal/produtos-pendentes"
                     or (cancellation and self.command == "POST")
                     or (path.path in ("/api/sales", "/api/entradas/receber") and self.command == "POST")
                 )
@@ -2240,10 +2541,17 @@ def main():
                 migrate_sale_discounts(db)
                 faturamento.migrate_costs(db)
                 fiscal.migrate(db)
+                migrate_customers_address(db)
             with connect(args.database, write=True) as db:
                 link_previous_customers(db)
             with connect(args.database, catalog=args.catalog_database) as db:
                 initialize_catalog(db)
+            with connect(args.database, write=True, catalog=args.catalog_database) as db:
+                migracao_nfce = migrar_produtos_nfce(db)
+                if migracao_nfce["migrados"]:
+                    print(f"Migração fiscal de produtos: {len(migracao_nfce['migrados'])} produto(s) atualizado(s).", flush=True)
+                if migracao_nfce["nao_encontrados"]:
+                    print("Códigos antigos sem produto correspondente: " + ", ".join(migracao_nfce["nao_encontrados"]), flush=True)
             port = server.server_address[1]
             server.lan = LanAccess(interface, port) if interface else None
         except (ValueError, OSError, sqlite3.Error) as error:

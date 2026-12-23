@@ -168,8 +168,28 @@ def note_item(det):
     if not re.fullmatch(r"[1-9][0-9]{0,2}", line) or not name or qty <= 0 or price < 0:
         raise FiscalError("Confira os itens do XML da NF-e recebida.")
     cost = cents(price / qty)
+    raw_gtin = field("cEAN").upper()
+    if raw_gtin == "SEM GTIN" or re.fullmatch(r"(?:[0-9]{8}|[0-9]{12,14})", raw_gtin):
+        gtin = raw_gtin
+    else:
+        gtin = ""
+    raw_cest = re.sub(r"[.\s-]", "", field("CEST"))
+    cest = raw_cest if re.fullmatch(r"[0-9]{7}", raw_cest) else ""
+    origem = ""
+    icms = det.find(f"{NFE}imposto/{NFE}ICMS")
+    if icms is not None:
+        for group in icms:
+            found = group.findtext(NFE + "orig", "").strip()
+            if re.fullmatch(r"[0-8]", found):
+                origem = found
+                break
+    raw_ncm = re.sub(r"[.\s-]", "", field("NCM"))
+    ncm = raw_ncm if re.fullmatch(r"[0-9]{8}", raw_ncm) else ""
+    unidade = field("uCom").strip().upper()[:6]
+    # Nao copiamos CFOP, CSOSN, CST, PIS ou COFINS da entrada para a saida.
     return {"line": int(line), "name": name[:120], "sku": field("cProd")[:60],
-            "qty": format(qty, "f"), "unit": field("uCom")[:10], "ncm": field("NCM"),
+            "qty": format(qty, "f"), "unit": field("uCom")[:10], "unidade_comercial": unidade,
+            "ncm": ncm, "gtin": gtin, "cest": cest, "origem": origem,
             "cost_cents": cost if cost <= 999_999_999 else None}
 
 

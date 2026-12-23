@@ -14,7 +14,7 @@ from fiscal import FiscalError, MAX_XML_BYTES, NFE, document_metadata, xml_tree
 DS = "{http://www.w3.org/2000/09/xmldsig#}"
 
 
-def _authorized(xml):
+def _authorized(xml, model="55"):
     if not 1 <= len(xml) <= MAX_XML_BYTES:
         raise FiscalError("O XML da NF-e precisa ter até 1 MB.")
     root = xml_tree(xml)
@@ -23,8 +23,8 @@ def _authorized(xml):
         raise FiscalError("Informe o XML nfeProc versão 4.00 com o protocolo de autorização.")
     note = document_metadata(root)
     protocol = root.find(f"{NFE}protNFe/{NFE}infProt")
-    if note["model"] != "55":
-        raise FiscalError("Informe uma NF-e autorizada de modelo 55.")
+    if note["model"] != model:
+        raise FiscalError("O modelo do XML não corresponde ao documento solicitado.")
     if not re.fullmatch(r"[0-9]{15}(?:[0-9]{2})?", protocol.findtext(NFE + "nProt", "")):
         raise FiscalError("O número do protocolo de autorização da NF-e é inválido.")
     try:
@@ -81,8 +81,10 @@ def _pdf(root, key):
         raise FiscalError("Não foi possível gerar o DANFE a partir do XML autorizado.", 500) from None
 
 
-def pdf_bytes(xml):
-    root, note = _authorized(xml)
+def pdf_bytes(xml, model="55"):
+    if model not in ("55", "65"):
+        raise FiscalError("Modelo de documento não suportado.")
+    root, note = _authorized(xml, model)
     signature = root.find(f"{NFE}NFe/{DS}Signature")
     reference = signature.find(f"{DS}SignedInfo/{DS}Reference") if signature is not None else None
     digest = reference.findtext(DS + "DigestValue") if reference is not None else None
@@ -90,7 +92,20 @@ def pdf_bytes(xml):
             or not signature.findtext(DS + "SignatureValue")
             or digest != root.findtext(f"{NFE}protNFe/{NFE}infProt/{NFE}digVal")):
         raise FiscalError("O XML da NF-e precisa conter a assinatura e o protocolo correspondente para baixar o DANFE.")
-    return _pdf(root, note["key"])
+    if model == "55":
+        return _pdf(root, note["key"])
+    if root.findtext(f"{NFE}protNFe/{NFE}infProt/{NFE}cStat") not in ("100", "150"):
+        raise FiscalError("O DANFE NFC-e exige protocolo de autorização.")
+    if not root.findtext(f"{NFE}NFe/{NFE}infNFeSupl/{NFE}qrCode"):
+        raise FiscalError("O XML da NFC-e não contém o QR Code necessário para o DANFE.")
+    try:
+        from brazilfiscalreport.danfce import Danfce
+    except ImportError:
+        raise FiscalError("Instale as dependências fiscais de requirements.txt para gerar o DANFE NFC-e.", 503) from None
+    try:
+        return bytes(Danfce(xml=ElementTree.tostring(root, encoding="unicode")).output())
+    except Exception:
+        raise FiscalError("Não foi possível gerar o DANFE NFC-e a partir do XML autorizado.", 500) from None
 
 
 def _render(root, key, path):

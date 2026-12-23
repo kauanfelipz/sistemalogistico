@@ -13,6 +13,12 @@ PRODUCT_CODES = (
     ("icms_code", "CST/CSOSN do ICMS", r"[0-9]{2,3}"),
     ("sn_activity", "Atividade do Simples Nacional", r"[0-9]{2}"),
 )
+PRODUCT_FISCAL_FIELDS = ("tax_profile", "origem", "gtin", "unidade_comercial", "cest")
+PIS_COFINS_NT = ("04", "05", "06", "07", "08", "09")
+PIS_COFINS_OUTR = ("49", "99")
+PIS_COFINS_VALID = PIS_COFINS_NT + PIS_COFINS_OUTR
+GTIN_PATTERN = re.compile(r"^(?:SEM GTIN|[0-9]{8}|[0-9]{12,14})$")
+PROFILE_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 SERVICE_CODES = (
     ("national_service", "Código de tributação nacional", r"[0-9]{6}"),
     ("municipal_service", "Código de tributação municipal", r"[0-9]{3}"),
@@ -61,6 +67,73 @@ def migrate(db):
         for table in ("products", "sale_lines"):
             if not any(row["name"] == "fiscal_codes" for row in db.execute(f"PRAGMA table_info({table})")):
                 db.execute(f"ALTER TABLE {table} ADD COLUMN fiscal_codes TEXT NOT NULL DEFAULT '{{}}'")
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(products)")}
+        additions = (
+            ("tax_profile", "TEXT NOT NULL DEFAULT ''"),
+            ("origem", "TEXT NOT NULL DEFAULT '' CHECK (origem = '' OR origem IN ('0','1','2','3','4','5','6','7','8'))"),
+            ("gtin", "TEXT NOT NULL DEFAULT ''"),
+            ("unidade_comercial", "TEXT NOT NULL DEFAULT ''"),
+            ("cest", "TEXT NOT NULL DEFAULT ''"),
+        )
+        for name, definition in additions:
+            if name not in columns:
+                db.execute(f"ALTER TABLE products ADD COLUMN {name} {definition}")
+
+
+def normalizar_sku(value):
+    return str(value or "").strip().casefold()
+
+
+def normalizar_gtin(value, *, allow_empty=False):
+    if value is None:
+        return "" if allow_empty else "SEM GTIN"
+    if not isinstance(value, str):
+        raise FiscalError("Informe o código de barras (GTIN) como texto.")
+    text = value.strip().upper()
+    if not text:
+        return "" if allow_empty else "SEM GTIN"
+    if text == "SEM GTIN":
+        return "SEM GTIN"
+    if GTIN_PATTERN.fullmatch(text):
+        return text
+    raise FiscalError("Confira o código de barras (GTIN): use 8, 12, 13 ou 14 dígitos numéricos, ou SEM GTIN. Não informe o código interno do produto.")
+
+
+def validate_product_fiscal(data):
+    """Valida campos fiscais diretos do cadastro do produto."""
+    result = {}
+    if "tax_profile" in data:
+        raw = data.get("tax_profile") or ""
+        if not isinstance(raw, str):
+            raise FiscalError("Selecione um perfil tributário válido.")
+        profile_id = raw.strip().lower()
+        if profile_id and not PROFILE_ID_PATTERN.fullmatch(profile_id):
+            raise FiscalError("Identificador de perfil tributário inválido.")
+        result["tax_profile"] = profile_id
+    if "origem" in data:
+        raw = "" if data.get("origem") is None else str(data.get("origem")).strip()
+        if raw and not re.fullmatch(r"[0-8]", raw):
+            raise FiscalError("A origem da mercadoria deve ser um dígito de 0 a 8.")
+        result["origem"] = raw
+    if "gtin" in data:
+        result["gtin"] = normalizar_gtin(data.get("gtin"), allow_empty=True)
+    if "unidade_comercial" in data:
+        raw = data.get("unidade_comercial") or ""
+        if not isinstance(raw, str):
+            raise FiscalError("Informe a unidade comercial como texto.")
+        unit = raw.strip().upper()
+        if unit and not 1 <= len(unit) <= 6:
+            raise FiscalError("A unidade comercial deve ter de 1 a 6 caracteres (ex.: UN, PC, CX).")
+        result["unidade_comercial"] = unit
+    if "cest" in data:
+        raw = data.get("cest") or ""
+        if not isinstance(raw, str):
+            raise FiscalError("Informe o CEST como texto.")
+        cest = re.sub(r"[.\s-]", "", raw.strip())
+        if cest and not re.fullmatch(r"[0-9]{7}", cest):
+            raise FiscalError("O CEST deve conter exatamente 7 dígitos numéricos.")
+        result["cest"] = cest
+    return result
 
 
 def validate_codes(data, fields):

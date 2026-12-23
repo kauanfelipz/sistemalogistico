@@ -59,6 +59,28 @@ def authorized_xml(*, status="100", environment="1", tp_imp="1", issue_month="12
 
 
 class DanfeTests(unittest.TestCase):
+    def test_nfce_pdf_exige_protocolo_assinatura_e_qr_original(self):
+        key = KEY[:20] + "65" + KEY[22:]
+        xml = (authorized_xml(environment="2").replace(KEY.encode(), key.encode())
+               .replace(b"<mod>55</mod>", b"<mod>65</mod>")
+               .replace(b"<tpImp>1</tpImp>", b"<tpImp>4</tpImp>"))
+        signature = (f'<Signature xmlns="http://www.w3.org/2000/09/xmldsig#"><SignedInfo>'
+                     f'<Reference URI="#NFe{key}"><DigestValue>ZGlnZXN0</DigestValue></Reference>'
+                     '</SignedInfo><SignatureValue>bW9jaw==</SignatureValue></Signature>').encode()
+        xml = xml.replace(b"</infNFe></NFe>", b"</infNFe><infNFeSupl><qrCode>https://exemplo.invalid/qr</qrCode></infNFeSupl>" + signature + b"</NFe>")
+        xml = xml.replace(b"<cStat>100</cStat>", b"<digVal>ZGlnZXN0</digVal><cStat>100</cStat>")
+        with patch("brazilfiscalreport.danfce.Danfce") as generator:
+            generator.return_value.output.return_value = b"%PDF-exemplo"
+            self.assertEqual(danfe_nfe.pdf_bytes(xml, "65"), b"%PDF-exemplo")
+            self.assertIn("https://exemplo.invalid/qr", generator.call_args.kwargs["xml"])
+            with self.assertRaises(FiscalError):
+                danfe_nfe.pdf_bytes(xml.replace(b"<qrCode>https://exemplo.invalid/qr</qrCode>", b""), "65")
+            self.assertEqual(danfe_nfe.pdf_bytes(xml.replace(b"<cStat>100</cStat>", b"<cStat>150</cStat>"), "65"), b"%PDF-exemplo")
+            with self.assertRaises(FiscalError):
+                danfe_nfe.pdf_bytes(xml.replace(b"<cStat>100</cStat>", b"<cStat>110</cStat>"), "65")
+            with self.assertRaises(FiscalError):
+                danfe_nfe.pdf_bytes(xml.replace(b"<digVal>ZGlnZXN0</digVal>", b"<digVal>b3V0cm8=</digVal>"), "65")
+
     def assert_a4_portrait(self, path):
         data = path.read_bytes()
         self.assertTrue(data.startswith(b"%PDF-"))

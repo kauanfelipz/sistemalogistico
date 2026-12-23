@@ -40,6 +40,24 @@ class Onda1Test(unittest.TestCase):
         with loja.connect(self.database, catalog=self.catalog) as db:
             initialize_catalog(db)
 
+    def test_limite_estoque_migracao_e_cadastro(self):
+        with loja.connect(self.database, catalog=self.catalog) as db:
+            initialize_catalog(db)  # Reaplicação não perde dados e mantém a migração idempotente.
+            self.assertIsNone(loja.product(db, 1)["stock_minimum"])
+        with loja.connect(self.database, write=True, catalog=self.catalog) as db:
+            data = {"sku": "TESTE", "name": "Produto fictício", "description": "Teste",
+                    "condition": "novo", "price_cents": 500, "stock": 4, "stock_minimum": 5}
+            item = loja.save_product(db, data)
+            self.assertEqual(item["stock_minimum"], 5)
+            data.update(revision=item["revision"], stock=2)
+            data.pop("stock_minimum")
+            item = loja.save_product(db, data, item["id"])
+            self.assertEqual((item["stock"], item["stock_minimum"]), (2, 5))
+            data.update(revision=item["revision"], stock_minimum=None)
+            self.assertIsNone(loja.save_product(db, data, item["id"])["stock_minimum"])
+            for schema in ("main", "catalog"):
+                self.assertEqual(db.execute(f"PRAGMA {schema}.journal_mode").fetchone()[0], "delete")
+
     def receipt_request(self, response_error=None):
         handler = loja.Handler.__new__(loja.Handler)
         handler.server = SimpleNamespace(database=self.database, catalog_database=self.catalog,

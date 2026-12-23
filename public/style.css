@@ -446,3 +446,16 @@ dialog::backdrop { background: #142e2b80; }
   .home-heading { align-items: flex-start; flex-direction: column; }
 }
 @media screen and (max-width: 420px) { .home-summary { grid-template-columns: 1fr; } }
+
+/* Situações fiscais usam texto e cor para facilitar a leitura da lista. */
+.fiscal-state-cell { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+.fiscal-state { display: inline-block; border: 1px solid transparent; border-radius: 999px; padding: 3px 9px; font-size: .82rem; font-weight: 600; line-height: 1.4; }
+.fiscal-state--unissued { color: #754b00; background: #fff5da; border-color: #e8d094; }
+.fiscal-state--issued { color: #14563f; background: #e8f5ed; border-color: #b6d9c4; }
+.fiscal-state--cancelled { color: #8a2525; background: #fcecec; border-color: #e7bcbc; }
+.fiscal-state--other { color: #394d4a; background: #edf2f0; border-color: #d2ded9; }
+
+.stock-low { display: inline-block; margin-left: 8px; padding: 2px 8px; border: 1px solid #e8d094; border-radius: 999px; background: #fff5da; color: #754b00; font-size: .8rem; font-weight: 600; }
+.cep-status { display: block; margin-top: 4px; font-size: .8rem; min-height: 1.1em; color: var(--muted); }
+.cep-status.ok { color: var(--primary); }
+.cep-status.error { color: #861f13; }

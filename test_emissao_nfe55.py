@@ -164,12 +164,15 @@ class EmissaoNfe55Tests(unittest.TestCase):
 
     def test_campos_ausentes_bloqueiam_nf_e_antes_de_reservar_numero(self):
         form = self.prepare_native()
-        for change, message in (({"dest_ibge": ""}, "IBGE"), ({"dest_ind_ie":"1"}, "inscrição estadual")):
+        for change, message in (
+            ({"dest_ibge": "", "dest_city": "Cidade Inexistente"}, "IBGE"),
+            ({"dest_ind_ie": "1"}, "inscrição estadual"),
+        ):
             with self.subTest(change=change), self.assertRaisesRegex(FiscalError, message):
                 loja.issue_nfe55(self.database, 1, "2", form={**form, **change})
         with loja.connect(self.database, write=True) as db:
             db.execute("UPDATE products SET fiscal_codes=json_remove(fiscal_codes,'$.ncm')")
-        with self.assertRaisesRegex(FiscalError, "ncm"):
+        with self.assertRaisesRegex(FiscalError, "NCM"):
             loja.issue_nfe55(self.database, 1, "2", form=form)
         with loja.connect(self.database) as db:
             self.assertIsNone(db.execute("SELECT 1 FROM fiscal_issues WHERE model='55'").fetchone())

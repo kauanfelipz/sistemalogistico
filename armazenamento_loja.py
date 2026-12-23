@@ -7,7 +7,12 @@ CATALOG_PRODUCTS = """
     SELECT p.id, COALESCE(loja_sku, '') AS sku, nome AS name, descricao AS description,
            condicao AS condition, CAST(ROUND(preco * 100) AS INTEGER) AS price_cents,
            estoque AS stock, loja_revision AS revision,
-           local.cost_cents, COALESCE(local.fiscal_codes, '{}') AS fiscal_codes
+           local.cost_cents, local.stock_minimum, COALESCE(local.fiscal_codes, '{}') AS fiscal_codes,
+           COALESCE(local.tax_profile, '') AS tax_profile,
+           COALESCE(local.origem, '') AS origem,
+           COALESCE(local.gtin, '') AS gtin,
+           COALESCE(local.unidade_comercial, '') AS unidade_comercial,
+           COALESCE(local.cest, '') AS cest
     FROM catalog.produtos p LEFT JOIN main.products local ON local.bot_product_id = p.id
     WHERE p.ativo = 1
 """
@@ -49,6 +54,13 @@ def require_atomic_journals(db):
         db.execute(f"PRAGMA {schema}.synchronous = FULL")
 
 
+def migrate_stock_minimum_v1(db):
+    """Migração incremental do limite opcional, sem alterar o catálogo compartilhado."""
+    fields = {row["name"] for row in db.execute("PRAGMA main.table_info(products)")}
+    if "stock_minimum" not in fields:
+        db.execute("ALTER TABLE products ADD COLUMN stock_minimum INTEGER CHECK (stock_minimum IS NULL OR (typeof(stock_minimum) = 'integer' AND stock_minimum BETWEEN 0 AND 999999999))")
+
+
 def initialize_catalog(db):
     fields = {row["name"] for row in db.execute("PRAGMA catalog.table_info(produtos)")}
     if not CATALOG_REQUIRED_FIELDS <= fields:
@@ -85,6 +97,7 @@ def initialize_catalog(db):
         fields = {row["name"] for row in db.execute("PRAGMA main.table_info(products)")}
         if "bot_product_id" not in fields:
             db.execute("ALTER TABLE products ADD COLUMN bot_product_id INTEGER")
+        migrate_stock_minimum_v1(db)
         db.execute("CREATE UNIQUE INDEX IF NOT EXISTS shop_bot_product ON products(bot_product_id)")
         import_products(db)
         db.execute("INSERT OR IGNORE INTO loja_catalogo VALUES (1, ?)", (catalog_file,))

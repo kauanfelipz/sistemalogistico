@@ -60,11 +60,33 @@ Para usar o histórico do programa antigo, selecione um CSV da pasta `Vendedores
 
 - Em **Produtos e estoque → Dados fiscais do produto**, registre NCM, CFOP de referência, CST/CSOSN do ICMS, atividade do Simples Nacional (`cAtivSN`), CST do IBS/CBS e `cClassTrib` quando aplicável. As vendas novas guardam uma cópia dos códigos de cada produto. Confirme o CFOP e a tributação da operação no emissor.
 - Na OS, classifique os itens extras como **Peça ou produto** ou **Serviço**. Os itens do catálogo entram como produto e os avulsos antigos aparecem como **A classificar**. A tela **Dados fiscais do serviço principal** mostra os valores brutos por tipo e permite guardar os códigos usados na NFS-e.
-- Em **Vendas → Histórico → Detalhes → Notas fiscais da venda**, abra o emissor Sebrae. Depois de emitir, baixe o XML com protocolo no emissor e use **Vincular XML**. O histórico aceita NF-e (55) e NFC-e (65).
-- Em **Ordens de serviço → Notas fiscais da OS**, abra o Emissor Nacional para serviços prestados em Montes Claros/MG. Baixe o XML da NFS-e no portal e vincule-o à OS. Também é possível vincular a NF-e ou NFC-e referente às peças, conforme a operação.
-- Os XMLs ficam no banco local e aparecem com o ambiente de produção ou homologação. A importação confere a estrutura e impede o vínculo da mesma chave e ambiente a dois registros. Consulte a situação fiscal da nota no emissor. **Desvincular** elimina a cópia local; o cancelamento fiscal é feito no emissor.
+### Preparar a emissão em homologação
 
-Os campos são referências para a emissão externa, sem cálculo de alíquotas pelo sistema da loja. Confirme com a contabilidade os códigos aplicáveis e se o IBS/CBS da empresa é recolhido no DAS ou no regime regular. Os leiautes usam grupos diferentes conforme essa opção. Consulte a [NT 2026.005 para NF-e/NFC-e](https://www.nfe.fazenda.gov.br/portal/exibirArquivo.aspx?conteudo=zSgnErINMF8%3D), a [NT 009 para NFS-e](https://www.gov.br/nfse/pt-br/noticias/publicada-a-nota-tecnica-009-da-nfs-e) e as [orientações de Montes Claros](https://financas.montesclaros.mg.gov.br/pagina/nota-fiscal-de-servicos-eletronica-nacional).
+Na pasta do projeto, instale as dependências no Python que executará a loja. Na primeira configuração, crie a cópia local do modelo.
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+test -e dados/fiscal.json || (umask 077 && mkdir -p dados && cp fiscal.exemplo.json dados/fiscal.json)
+```
+
+Em `dados/fiscal.json`, mantenha `ambiente` como `homologacao`, informe o caminho absoluto do certificado A1 e preencha os dados do emitente. Para cada tipo de nota que for testar, confira a série e o primeiro número de homologação. Na seção `nfce.produtos`, use os códigos internos dos produtos da venda. Na seção `nfse`, preencha o regime e os tributos do prestador. Para carregar outra configuração, defina `LOJA_FISCAL_CONFIG` com o caminho do arquivo.
+
+No Bash, informe a senha do A1 no terminal e inicie a loja na mesma sessão.
+
+```bash
+read -rsp 'Senha do certificado A1: ' LOJA_FISCAL_SENHA && echo
+export LOJA_FISCAL_SENHA
+.venv/bin/python loja.py
+unset LOJA_FISCAL_SENHA
+```
+
+- Em **Vendas → Histórico → Detalhes → Notas fiscais da venda**, confira o ambiente e use **Emitir NFC-e** para a venda de balcão.
+- Em **Ordens de serviço → Notas fiscais da OS**, salve a OS, confira o valor dos serviços e a data de competência e use **Emitir NFS-e**.
+- Se o retorno ficar pendente, use **Consultar envio**. Quando a autorização é confirmada, o XML fica vinculado ao registro.
+- Para uma NF-e modelo 55 emitida externamente, use **Vincular XML** e selecione o arquivo com protocolo de autorização. O histórico também aceita XMLs de NFC-e e, na OS, de NFS-e.
+
+Confirme com a contabilidade os códigos aplicáveis e se o IBS/CBS da empresa é recolhido no DAS ou no regime regular. Os leiautes usam grupos diferentes conforme essa opção. Consulte a [NT 2026.005 para NF-e/NFC-e](https://www.nfe.fazenda.gov.br/portal/exibirArquivo.aspx?conteudo=zSgnErINMF8%3D), a [NT 009 para NFS-e](https://www.gov.br/nfse/pt-br/noticias/publicada-a-nota-tecnica-009-da-nfs-e) e as [orientações de Montes Claros](https://financas.montesclaros.mg.gov.br/pagina/nota-fiscal-de-servicos-eletronica-nacional).
 
 ## Faturamento da loja
 
@@ -96,7 +118,7 @@ Para usar uma fila de impressão configurada no Linux, selecione **Imprimir pelo
 
 ## Dados e cópia de segurança
 
-O catálogo compartilhado padrão é `../messenger_bot/database/produtos.db` e precisa estar inicializado pelo Messenger Bot. Se o bot usar outro arquivo, passe o mesmo caminho em `python3 loja.py --catalog-database /caminho/produtos.db`.
+O catálogo compartilhado padrão é `../bot_messenger/database/produtos.db` e precisa estar inicializado pelo Messenger Bot. Se a pasta `bot_messenger` estiver ausente, a loja procura em `../messenger_bot`. Se o bot usar outro arquivo, passe o mesmo caminho em `python3 loja.py --catalog-database /caminho/produtos.db`. Ao reiniciar, o bot precisa manter o catálogo vinculado no modo de diário `DELETE` para que as vendas e baixas de estoque sejam gravadas juntas.
 
 No primeiro acesso, a loja vincula os produtos antigos ao catálogo compartilhado. Produtos com correspondência única por nome passam a usar o preço e estoque do bot. Os produtos exclusivos da loja mantêm preço, estoque e código e entram com condição inicial **Novo**, que pode ser editada no catálogo.
 

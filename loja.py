@@ -29,7 +29,9 @@ from whatsapp_orcamento import link_orcamento, numero_whatsapp
 
 
 ROOT = Path(__file__).resolve().parent
-BOT_ROOT = ROOT.parent / "messenger_bot"
+BOT_ROOT = ROOT.parent / "bot_messenger"
+if not BOT_ROOT.is_dir():
+    BOT_ROOT = ROOT.parent / "messenger_bot"
 TZ = ZoneInfo("America/Sao_Paulo")
 STAGES = (
     "Recebida", "Em avaliação", "Aguardando aprovação",

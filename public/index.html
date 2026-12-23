@@ -8,46 +8,43 @@
   <script src="/app.js" defer></script>
 </head>
 <body>
-  <aside class="sidebar">
-    <a class="brand" href="#recepcao">
-      <span class="brand-mark" aria-hidden="true">OS</span>
-      <span>Over System<small>Electronics</small></span>
-    </a>
-    <nav aria-label="Menu">
-      <details class="nav-group" open>
-        <summary>Atendimento</summary>
-        <a href="#recepcao"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h5l2 3h4l2-3h5 M3 12l3-7h12l3 7v7H3z"/></svg>Recepção</a>
-        <a href="#clientes"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="8" r="4"/><path d="M3 21v-2a7 7 0 0 1 14 0v2 M17 5a4 4 0 0 1 0 7 M19 15a6 6 0 0 1 3 5"/></svg>Clientes</a>
-        <a href="#ordens"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5H5v16h14V5h-2 M9 3h6v4H9z M8 11h8 M8 15h6"/></svg>Ordens de serviço</a>
+  <button id="menu-toggle" class="menu-toggle" type="button" aria-controls="sidebar" aria-expanded="false" aria-label="Abrir menu">☰ Menu</button>
+  <aside class="sidebar" id="sidebar">
+    <a class="brand" href="#inicio"><span class="brand-mark" aria-hidden="true">OS</span><span>Over System<small>Electronics</small></span></a>
+    <nav aria-label="Menu principal">
+      <a href="#inicio">Início</a>
+      <details class="nav-group" open><summary>Atendimento e clientes</summary>
+        <a href="#recepcao">Nova entrada / OS</a><a href="#ordens">Ordens de serviço</a><a href="#clientes">Clientes</a>
       </details>
-      <details class="nav-group">
-        <summary>Estoque e vendas</summary>
-        <a href="#produtos"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7l9-4 9 4-9 4z M3 7v10l9 4 9-4V7 M12 11v10"/></svg>Produtos e estoque</a>
-        <a href="#entradas"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10v10h16V10 M12 3v11 M8 10l4 4 4-4"/></svg>Entradas de estoque</a>
-        <details class="nav-subgroup">
-          <summary>Vendas</summary>
-          <a href="#vendas/novo">Nova venda</a>
-          <a href="#vendas/historico">Histórico</a>
-          <a href="#vendas/orcamentos">Orçamentos</a>
-          <a href="#produtos/novo">Cadastrar produto</a>
-        </details>
+      <details class="nav-group"><summary>Vendas</summary>
+        <a href="#vendas/novo">Nova venda</a><a href="#vendas/historico">Histórico</a><a href="#vendas/orcamentos">Orçamentos</a>
       </details>
-      <details class="nav-group">
-        <summary>Gestão</summary>
-        <a href="#faturamento"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 20h18 M5 16v-5h3v5z M11 16V8h3v8z M17 16V4h3v12z"/></svg>Faturamento</a>
-        <a href="#comissoes"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 19h18 M4 15l5-5 4 3 7-8 M15 5h5v5"/></svg>Comissões</a>
-        <a href="#fiscal"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h9l3 3v15H6z M14 3v5h4 M9 12h6 M9 16h6"/></svg>Fiscal</a>
+      <details class="nav-group"><summary>Estoque</summary>
+        <a href="#produtos">Produtos e catálogo</a><a href="#entradas">Entradas de estoque</a>
       </details>
+      <details class="nav-group" id="finance-menu"><summary>Financeiro</summary>
+        <a href="#faturamento">Faturamento e contas</a><a href="#comissoes">Comissões</a>
+      </details>
+      <details class="nav-group" id="fiscal-menu"><summary>Fiscal</summary><a href="#fiscal">Emissão e configuração</a></details>
+      <details class="nav-group" id="settings-menu" hidden><summary>Configurações</summary><div class="network-actions">
+        <button class="secondary" id="accounts-open" hidden>Usuários e permissões</button>
+        <button class="secondary" id="show-network" type="button" hidden>Acesso na rede</button>
+        <button class="secondary" id="leave-network" type="button" hidden>Sair do sistema</button>
+      </div></details>
     </nav>
-    <div class="network-actions">
-      <button class="secondary" id="accounts-open" hidden>Usuários e permissões</button>
-      <button class="secondary" id="show-network" type="button" hidden>Acesso na rede</button>
-      <button class="secondary" id="leave-network" type="button" hidden>Sair do sistema</button>
-    </div>
   </aside>
 
   <main>
     <p id="boot-error" class="notice error" role="alert" hidden></p>
+
+    <section id="inicio" class="screen" hidden>
+      <header class="page-heading page-heading-actions home-heading">
+        <div><p class="breadcrumb">Início / Visão geral</p><h1>Visão geral</h1><p id="home-date"></p><p id="home-fiscal" class="home-fiscal" hidden></p></div>
+        <div class="home-actions"><a class="button" href="#vendas/novo">Nova venda</a><a class="button secondary" href="#recepcao">Nova OS</a><a class="button secondary" id="home-incoming" href="#entradas">Entrada de estoque</a></div>
+      </header>
+      <section aria-labelledby="home-summary-title"><h2 id="home-summary-title">Resumo da oficina</h2><div id="home-summary" class="home-summary" aria-live="polite"><p>Carregando resumo…</p></div></section>
+      <section class="card home-work" aria-labelledby="home-work-title"><div class="card-heading"><h2 id="home-work-title">Ordens recentes</h2><a href="#ordens">Ver todas</a></div><div id="home-orders" class="table-wrap" aria-live="polite">Carregando ordens…</div><button id="home-retry" class="secondary" type="button" hidden>Tentar novamente</button></section>
+    </section>
 
     <section id="recepcao" class="screen">
       <header class="page-heading page-heading-actions">

@@ -1757,9 +1757,42 @@ function initSalesQuotes() {
   });
 }
 
+async function loadHome(version) {
+  const summary = $("#home-summary"), ordersPanel = $("#home-orders"), retry = $("#home-retry");
+  summary.textContent = "Carregando resumo…"; ordersPanel.textContent = "Carregando ordens…"; retry.hidden = true; retry.disabled = true;
+  try {
+    const [counts, orders] = await Promise.all([api("/order-stages"), api("/orders?" + new URLSearchParams({q: "", stage: ""}))]);
+    if (version !== routeVersion) return;
+    const byStage = new Map(counts.map(({stage, count}) => [stage, count]));
+    summary.replaceChildren(...queueStages.slice(0, 4).map(([stage, label]) => {
+      const card = link("", "#ordens"); card.className = "home-stat card";
+      card.append(node("span", label), node("strong", String(byStage.get(stage) ?? 0)));
+      card.addEventListener("click", () => { searchForm.elements.q.value = ""; searchForm.elements.stage.value = stage; });
+      return card;
+    }));
+    const recent = orders.slice(0, 5);
+    if (!recent.length) ordersPanel.replaceChildren(node("p", "Nenhuma ordem encontrada.", "empty"));
+    else renderTable(ordersPanel, ["OS", "Cliente", "Equipamento", "Situação", "Ação"], recent.map(order => [orderNumber(order.id), order.customer, order.equipment, order.stage, link("Abrir", "#ordens/" + order.id)]), "Nenhuma ordem encontrada.");
+  } catch (error) {
+    if (version !== routeVersion) return;
+    summary.textContent = "Resumo indisponível."; ordersPanel.textContent = "Não foi possível carregar as ordens. " + error.message; retry.hidden = false;
+  } finally { retry.disabled = false; }
+  if (can("fiscal")) {
+    try {
+      const result = await api("/fiscal/certificado");
+      if (version !== routeVersion) return;
+      const environment = result.environment;
+      const indicator = $("#home-fiscal");
+      indicator.hidden = !["producao", "homologacao"].includes(environment);
+      indicator.textContent = environment === "homologacao" ? "Ambiente fiscal: Homologação" : "Ambiente fiscal: Produção";
+      indicator.classList.toggle("homologation", environment === "homologacao");
+    } catch { $("#home-fiscal").hidden = true; }
+  }
+}
+
 async function route() {
   const version = ++routeVersion;
-  const [view, id, detail] = location.hash.slice(1).split("/");
+  const [view, id, detail] = (location.hash.slice(1) || "inicio").split("/");
   if ((["comissoes", "faturamento", "fiscal"].includes(view) && !can(view)) || (view === "entradas" && !can("fiscal"))) {
     location.replace("#recepcao");
     return;
@@ -1767,11 +1800,11 @@ async function route() {
   if (quoteProductDialog.open) quoteProductDialog.close();
   if ($("#sale-dialog").open) $("#sale-dialog").close();
   if ($("#incoming-dialog").open) $("#incoming-dialog").close();
-  const screen = ["clientes", "ordens", "produtos", "entradas", "vendas", "comissoes", "faturamento", "fiscal"].includes(view)
+  const screen = ["inicio", "clientes", "ordens", "produtos", "entradas", "vendas", "comissoes", "faturamento", "fiscal"].includes(view)
     && document.getElementById(view) ? view : "recepcao";
   document.querySelectorAll(".screen").forEach((section) => { section.hidden = section.id !== screen; });
   document.querySelectorAll("nav a").forEach((anchor) => {
-    if (anchor.hash === "#" + screen) anchor.setAttribute("aria-current", "page");
+    if (anchor.hash === (screen === "vendas" ? "#vendas/" + (id || "novo") : "#" + screen)) anchor.setAttribute("aria-current", "page");
     else anchor.removeAttribute("aria-current");
   });
   const activeLink = document.querySelector('nav a[aria-current="page"]');
@@ -1825,7 +1858,9 @@ async function route() {
     if (id === "novo") productForm.elements.name.focus();
   }
   try {
-    if (screen === "recepcao") {
+    if (screen === "inicio") {
+      await loadHome(version);
+    } else if (screen === "recepcao") {
       await Promise.all([refreshReceptionQueue(), loadCustomerPicker(version)]);
     } else if (screen === "clientes") {
       await loadCustomers(id, version);
@@ -1927,11 +1962,21 @@ function initAccounts() {
 }
 
 function init() {
+  $("#home-date").textContent = new Intl.DateTimeFormat("pt-BR", {dateStyle: "full"}).format(new Date());
+  $("#home-incoming").hidden = !can("fiscal");
+  $("#home-retry").addEventListener("click", () => loadHome(routeVersion));
+  const menu = $("#menu-toggle"), sidebar = $("#sidebar");
+  function closeMenu() { sidebar.classList.remove("menu-open"); menu.setAttribute("aria-expanded", "false"); menu.setAttribute("aria-label", "Abrir menu"); }
+  menu.addEventListener("click", () => { const open = sidebar.classList.toggle("menu-open"); menu.setAttribute("aria-expanded", String(open)); menu.setAttribute("aria-label", open ? "Fechar menu" : "Abrir menu"); });
+  sidebar.addEventListener("click", event => { if (event.target.closest("a")) closeMenu(); });
+  document.addEventListener("keydown", event => { if (event.key === "Escape" && sidebar.classList.contains("menu-open")) { closeMenu(); menu.focus(); } });
   if (config.user.admin) initAccounts();
   if (config.user.admin) initFiscalSetup();
   for (const sector of ["comissoes", "faturamento", "fiscal"]) {
     if (!can(sector)) document.querySelectorAll('a[href="#' + sector + '"]').forEach(a => a.hidden = true);
   }
+  $("#finance-menu").hidden = !can("faturamento") && !can("comissoes");
+  $("#fiscal-menu").hidden = !can("fiscal");
   $(".sale-seller").hidden = !can("comissoes");
   if (!can("fiscal")) document.querySelectorAll(".fiscal-issue").forEach(form => form.closest("details").hidden = true);
   if (can("fiscal")) incoming.init();
@@ -2028,6 +2073,7 @@ function init() {
   }
   {
     $("#leave-network").hidden = false;
+    $("#settings-menu").hidden = false;
     $("#leave-network").addEventListener("click", async () => {
       try {
         await api("/logout", "POST", {});

@@ -12,6 +12,7 @@ const fiscalTransactionFilters = $("#fiscal-transaction-filters");
 const productForm = $("#product-form");
 const itemForm = $("#sale-item-form");
 const saleForm = $("#sale-form");
+const saleCreatedDialog = $("#sale-created-dialog");
 const sellerForm = $("#seller-form");
 const commissionPaymentForm = $("#commission-payment");
 const commissionReceivableForm = $("#commission-receivable");
@@ -35,6 +36,7 @@ document.head.append(pageSize);
 
 let config;
 let routeVersion = 0;
+let createdSaleId = null;
 let newOrder;
 let activeOrder;
 let orderEditVersion = 0;
@@ -616,6 +618,12 @@ async function loadFiscalTransactions(page = fiscalTransactionPage, filters = fi
       venda_cancelada: "Venda cancelada",
       classificar: "Classificar itens da OS", informar_servico: "Informar o valor do serviço", configurar: "Configuração pendente",
     };
+    const stateTitles = {
+      nova: "Nenhuma nota fiscal emitida ou anexada para esta venda.",
+      autorizada: "Nota fiscal emitida e autorizada na SEFAZ por este sistema.",
+      vinculada: "Nota fiscal emitida fora do sistema e anexada manualmente a esta venda.",
+      venda_cancelada: "Venda cancelada; não gera emissão fiscal.",
+    };
     renderTable($("#fiscal-transaction-table"), ["Transação", "Data", "Valor", "Situação fiscal", "Ação"], entries.map(entry => {
       const sale = entry.model === "65";
       const reference = sale ? "Venda " + entry.id : "OS " + orderNumber(entry.id) + " · NFS-e";
@@ -625,7 +633,9 @@ async function loadFiscalTransactions(page = fiscalTransactionPage, filters = fi
       const state = node("span", undefined, "fiscal-state-cell");
       const category = { nova: "unissued", autorizada: "issued", vinculada: "issued",
         cancelada: "cancelled", venda_cancelada: "cancelled" }[entry.state] || "other";
-      state.append(node("span", states[entry.state] || entry.state, "fiscal-state fiscal-state--" + category));
+      const badge = node("span", states[entry.state] || entry.state, "fiscal-state fiscal-state--" + category);
+      if (stateTitles[entry.state]) badge.title = stateTitles[entry.state];
+      state.append(badge);
       const other = entry.note_environments.filter(value => value !== environment);
       if (other.length) {
         const labels = other.map(value => value === "1" ? "Produção" : "Homologação");
@@ -1555,6 +1565,11 @@ async function showSale(id, showNotes = false) {
     nfe55.dataset.path = "/sales/" + id + "/fiscal";
     nfe55.dataset.total = price(sale.total_cents);
     nfe55.dataset.payment = sale.payment;
+    const customerName = (sale.customer_name || sale.cliente_nome || "").trim();
+    if (
+      customerName && customerName.toLocaleLowerCase("pt-BR") !== "não identificado"
+      && !nfe55.elements.dest_name.value.trim()
+    ) nfe55.elements.dest_name.value = customerName;
     delete nfe55.elements.operation.dataset.manual;
     delete nfe55.elements.final_consumer.dataset.manual;
     nfe55.elements.dest_ind_ie.value = "9";
@@ -1604,11 +1619,26 @@ async function showSale(id, showNotes = false) {
 async function loadSales(version = routeVersion) {
   const sales = await api("/sales");
   if (version !== routeVersion) return;
-  renderTable($("#sales-table"), ["Venda", "Data", "Vendedor", "Total", "Situação", "Ação"],
-    sales.map((sale) => [
-      sale.id, time.format(new Date(sale.sold_at)), sale.seller || "—", price(sale.total_cents),
-      sale.cancelled_at ? "Cancelada" : "Registrada", button("Detalhes", () => showSale(sale.id)),
-    ]), "Nenhuma venda registrada.");
+  renderTable($("#sales-table"), ["Venda", "Cliente", "Itens", "Data", "Vendedor", "Total", "Situação", "Ação"],
+    sales.map((sale) => {
+      const items = Array.isArray(sale.items) ? sale.items : [];
+      const labels = items.map((item) => item.quantity + "x " + item.name);
+      const extra = labels.length - 1;
+      const summary = labels.length
+        ? labels[0] + (extra ? " + " + extra + (extra === 1 ? " item" : " itens") : "")
+        : "—";
+      const itemSummary = node("span", summary);
+      if (labels.length) itemSummary.title = labels.join(" · ");
+      const customerName = sale.customer_name || sale.cliente_nome || "";
+      const unidentified = !customerName || customerName === "Não identificado";
+      const customer = node("span", customerName || "Não identificado", unidentified ? "commission-note" : "");
+      if (customerName) customer.title = customerName;
+      return [
+        sale.id, customer, itemSummary, time.format(new Date(sale.sold_at)), sale.seller || "—",
+        price(sale.total_cents), sale.cancelled_at ? "Cancelada" : "Registrada",
+        button("Detalhes", () => showSale(sale.id)),
+      ];
+    }), "Nenhuma venda registrada.");
 }
 
 async function loadSellers(version = routeVersion) {
@@ -2650,6 +2680,14 @@ function init() {
 
   saleForm.elements.seller_id.addEventListener("change", renderCart);
   saleForm.elements.discount.addEventListener("input", renderSaleTotals);
+  $("#sale-created-emit").addEventListener("click", () => {
+    const id = createdSaleId;
+    saleCreatedDialog.close();
+    if (id !== null) void showSale(id, true);
+  });
+  $("#sale-created-later").addEventListener("click", () => {
+    saleCreatedDialog.close();
+  });
   handleSubmit(saleCancelForm, async ({reason}) => {
     const id = saleCancelForm.dataset.saleId;
     const showNotes = saleCancelForm.dataset.showNotes === "yes";
@@ -2701,7 +2739,8 @@ function init() {
       renderCart();
       const sellerId = data.seller_id ? Number(data.seller_id) : null;
       const sold = await api("/sales", "POST", {
-        payment: data.payment, seller_id: sellerId, lines: payload, discount_cents: discount, request_key: saleKey,
+        payment: data.payment, seller_id: sellerId, cliente_nome: (data.cliente_nome || "").trim(),
+        lines: payload, discount_cents: discount, request_key: saleKey,
       });
       saleKey = requestKey();
       cart.clear();
@@ -2713,6 +2752,8 @@ function init() {
       } catch {
         notice(saleForm, "Venda registrada. Reabra a tela para atualizar as listas.", true);
       }
+      createdSaleId = sold.id;
+      if (!saleCreatedDialog.open) saleCreatedDialog.showModal();
     } catch (error) {
       if (error.status === 409) await loadProducts().catch(() => {});
       throw error;

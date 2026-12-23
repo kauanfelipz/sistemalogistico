@@ -204,6 +204,7 @@ dialog::backdrop { background: #142e2b80; }
 }
 
 .sale-seller { margin-top: 18px; }
+.sale-customer { margin-top: 12px; grid-template-columns: minmax(0, 1fr); }
 .sale-commission { display: grid; align-content: end; justify-items: end; text-align: right; color: var(--primary); }
 .sale-commission span, .commission-summary span { color: var(--muted); font-size: .85rem; }
 .sale-commission strong { font-size: 1.15rem; }

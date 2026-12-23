@@ -106,7 +106,8 @@ CREATE TABLE IF NOT EXISTS sales (
     sold_at TEXT NOT NULL,
     payment TEXT NOT NULL,
     total_cents INTEGER NOT NULL CHECK (total_cents >= 0),
-    discount_cents INTEGER NOT NULL DEFAULT 0 CHECK (discount_cents >= 0)
+    discount_cents INTEGER NOT NULL DEFAULT 0 CHECK (discount_cents >= 0),
+    customer_name TEXT
 );
 CREATE TABLE IF NOT EXISTS sale_cancellations (
     sale_id INTEGER PRIMARY KEY REFERENCES sales(id),
@@ -557,6 +558,12 @@ def save_product(db, data, product_id=None):
     return item
 
 
+def migrate_sale_customer(db):
+    columns = {row["name"] for row in db.execute("PRAGMA table_info(sales)")}
+    if "customer_name" not in columns:
+        db.execute("ALTER TABLE sales ADD COLUMN customer_name TEXT")
+
+
 def migrate_sale_discounts(db):
     db.execute("BEGIN IMMEDIATE")
     for table, definitions in (
@@ -574,7 +581,8 @@ def migrate_sale_discounts(db):
 
 def sale(db, sale_id):
     result = one(
-        db, f"""SELECT v.id, v.sold_at, v.payment, v.total_cents, v.discount_cents, attribution.seller,
+        db, f"""SELECT v.id, v.sold_at, v.payment, v.total_cents, v.discount_cents, v.customer_name,
+                    attribution.seller,
                     COALESCE(attribution.commission_cents, 0) AS commission_cents,
                     c.cancelled_at, c.cancelled_by, c.reason AS cancel_reason
                 FROM sales v LEFT JOIN ({comissoes.SALES_ATTRIBUTION}) attribution
@@ -582,6 +590,8 @@ def sale(db, sale_id):
                 LEFT JOIN sale_cancellations c ON c.sale_id = v.id WHERE v.id = ?""",
         (sale_id,), "Venda não encontrada.",
     )
+    customer_name = (result.pop("customer_name") or "").strip() or "Não identificado"
+    result["customer_name"] = result["cliente_nome"] = customer_name
     result["fiscal_documents"] = fiscal.documents(db, "sales", sale_id)
     result["emission"] = ({"state": "cancelada", "message": "Venda cancelada. A emissão está desabilitada."}
                           if result["cancelled_at"] else fiscal_status(db, "65", sale_id))
@@ -705,10 +715,17 @@ def register_sale(db, data):
     discount = data.get("discount_cents", 0)
     if type(discount) is not int or not 0 <= discount <= subtotal:
         raise Problem("O desconto da venda deve estar entre zero e o subtotal dos itens.")
+    customer_name = data.get("cliente_nome")
+    if customer_name is None:
+        customer_name = data.get("customer_name", "")
+    if not isinstance(customer_name, str) or len(customer_name.strip()) > 100:
+        raise Problem("O nome do cliente deve ter até 100 caracteres.")
+    customer_name = customer_name.strip() or None
     sold_at = now().isoformat(timespec="seconds")
     sale_id = db.execute(
-        "INSERT INTO sales (request_key, sold_at, payment, total_cents, discount_cents) VALUES (?, ?, ?, ?, ?)",
-        (key, sold_at, payment, subtotal - discount, discount),
+        """INSERT INTO sales (request_key, sold_at, payment, total_cents, discount_cents, customer_name)
+           VALUES (?, ?, ?, ?, ?, ?)""",
+        (key, sold_at, payment, subtotal - discount, discount, customer_name),
     ).lastrowid
     cumulative = allocated = 0
     for item, quantity, rate, unit_price in items:
@@ -1137,12 +1154,24 @@ def dispatch(db, method, path, query, data):
                 item["fiscal_codes"] = json.loads(item["fiscal_codes"])
             return items
         if path == "/api/sales":
-            return rows(
-                db, f"""SELECT v.id, v.sold_at, v.payment, v.total_cents, attribution.seller, c.cancelled_at
+            sales = rows(
+                db, f"""SELECT v.id, v.sold_at, v.payment, v.total_cents, attribution.seller,
+                               c.cancelled_at,
+                               COALESCE(NULLIF(TRIM(v.customer_name), ''), 'Não identificado') AS customer_name
                         FROM sales v LEFT JOIN ({comissoes.SALES_ATTRIBUTION}) attribution
                             ON attribution.sale_id = v.id
                         LEFT JOIN sale_cancellations c ON c.sale_id=v.id ORDER BY v.id DESC""",
             )
+            lines = rows(db, "SELECT sale_id, name, quantity FROM sale_lines ORDER BY sale_id DESC, name")
+            items_by_sale = {}
+            for line in lines:
+                items_by_sale.setdefault(line["sale_id"], []).append(
+                    {"name": line["name"], "quantity": line["quantity"]},
+                )
+            for sale_row in sales:
+                sale_row["items"] = items_by_sale.get(sale_row["id"], [])
+                sale_row["cliente_nome"] = sale_row["customer_name"]
+            return sales
         if path == "/api/fiscal/transacoes":
             month = query.get("month", [""])[0]
             if month:
@@ -2539,6 +2568,7 @@ def main():
                 db.executescript(access.SCHEMA)
                 comissoes.migrate_entries(db)
                 migrate_sale_discounts(db)
+                migrate_sale_customer(db)
                 faturamento.migrate_costs(db)
                 fiscal.migrate(db)
                 migrate_customers_address(db)

@@ -451,6 +451,11 @@
                 <span>Comissão da venda</span><strong id="sale-commission-total"></strong>
               </div>
             </div>
+            <div class="fields sale-customer">
+              <label>Cliente (opcional)
+                <input name="cliente_nome" maxlength="100" placeholder="Não identificado (deixe em branco se não souber)" autocomplete="off">
+              </label>
+            </div>
             <div class="checkout">
               <label>Pagamento<select name="payment" required><option value="">Selecione</option></select></label>
               <label>Desconto na venda (R$)
@@ -1128,6 +1133,14 @@
         <p class="notice" role="status" hidden></p>
       </form>
     </details>
+  </dialog>
+
+  <dialog id="sale-created-dialog" aria-labelledby="sale-created-title">
+    <h2 id="sale-created-title">Venda registrada! Deseja emitir a nota fiscal agora?</h2>
+    <div class="actions">
+      <button type="button" id="sale-created-emit">Emitir nota</button>
+      <button type="button" id="sale-created-later" class="secondary">Agora não</button>
+    </div>
   </dialog>
 
   <dialog id="commission-settle-dialog" aria-labelledby="commission-settle-title">
